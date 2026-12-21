@@ -171,7 +171,7 @@ printf '%s\n' "$A" | grep -q 'CRUCIBLE_WEIGHTS_CFG_ExecStart=.*crucible-weights'
 # text with no input context. So evaluate the module here and build the very
 # attribute the unit runs; the pin below ties that attribute back to the path
 # the render dumped, so the two cannot drift apart.
-weights_script_path() { # extra services.crucible attrs -> built script path
+weights_script_path() { # profile, then extra services.crucible attrs -> built script path
   nix-build --no-out-link --expr "
     let
       ev = import <nixpkgs/nixos/lib/eval-config.nix> {
@@ -180,8 +180,8 @@ weights_script_path() { # extra services.crucible attrs -> built script path
           services.crucible = {
             enable = true;
             modelsBaseDir = \"/var/lib/crucible-models\";
-            modelProfile = \"flash-next\";
-            $1
+            modelProfile = \"$1\";
+            $2
           };
         } ];
       };
@@ -189,7 +189,7 @@ weights_script_path() { # extra services.crucible attrs -> built script path
   " 2>/dev/null
 }
 WEIGHTS_BIN="$(printf '%s\n' "$A" | sed -n 's/^CRUCIBLE_WEIGHTS_CFG_ExecStart=//p')"
-BIN="$(weights_script_path "")"
+BIN="$(weights_script_path flash-next "")"
 if [ -n "$BIN" ] && [ "$BIN" = "$WEIGHTS_BIN" ]; then
   ok "the script read below is the one the unit runs"
 else
@@ -210,7 +210,16 @@ if [ -n "$WEIGHTS_BIN" ] && [ -n "$kb" ] && [ "$WEIGHTS_BIN" != "$kb" ]; then
 else
   fail "versionsToKeep=1 did not change the sync unit text"
 fi
-S1="$(cat "$(weights_script_path "download.versionsToKeep = 1;")" 2>/dev/null)"
+# Build the versionsToKeep=1 script independently, but TIE it back to the path
+# the K1 render named before reading it: the pin must prove what the unit
+# actually runs, not merely that some build with that option produces a text.
+KB="$(weights_script_path flash-next "download.versionsToKeep = 1;")"
+if [ -n "$KB" ] && [ -n "$kb" ] && [ "$KB" = "$kb" ]; then
+  ok "the versionsToKeep=1 script read below is the one that render named"
+else
+  fail "could not tie the versionsToKeep=1 build to the render ($KB vs $kb)"
+fi
+S1="$(cat "$kb" 2>/dev/null)"
 # Anchored on the whole line: the script's own prose mentions versionsToKeep=1,
 # so an unanchored needle would match the comment instead of the assignment.
 printf '%s\n' "$SCRIPT" | grep -qx 'versionsToKeep=2' && ok "default script bakes versionsToKeep=2" || fail "default script does not bake versionsToKeep=2"
@@ -245,6 +254,23 @@ if [ "$pa" != "$pb" ]; then
 else
   fail "profile switch did not change the weights unit — the profile is not reaching the script"
 fi
+# The section diff alone would also pass if any unrelated bit changed; prove
+# the profile itself lands in the generated script text. Build the glm5
+# script and tie it back to the path the P render names, then read it.
+GLM_RENDERED="$(printf '%s\n' "$pb" | sed -n 's/^CRUCIBLE_WEIGHTS_CFG_ExecStart=//p')"
+GLM="$(weights_script_path glm5 "")"
+if [ -n "$GLM" ] && [ -n "$GLM_RENDERED" ] && [ "$GLM" = "$GLM_RENDERED" ]; then
+  ok "the glm5 script read below is the one that render named"
+else
+  fail "could not tie the glm5 build to the render ($GLM vs $GLM_RENDERED)"
+fi
+GS="$(cat "$GLM_RENDERED" 2>/dev/null)"
+printf '%s\n' "$GS" | grep -qx 'expectedProfile=glm5' \
+  && ok "glm5 script guards on profile glm5" || fail "glm5 script does not carry expectedProfile=glm5"
+printf '%s\n' "$GS" | grep -qx 'profileDir=/var/lib/crucible-models/glm5' \
+  && ok "glm5 script uses the glm5 directory" || fail "glm5 script profileDir wrong"
+printf '%s\n' "$GS" | grep -qx 'repo=turboderp/GLM-5.3-Flash-exl3' \
+  && ok "glm5 script fetches the glm5 repo" || fail "glm5 script repo wrong"
 
 echo
 if [ $status -eq 0 ]; then echo "ALL PASS"; else echo "FAILURES PRESENT"; fi

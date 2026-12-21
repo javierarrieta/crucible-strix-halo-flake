@@ -287,14 +287,12 @@ let
           echo "crucible-weights: $targetDir exists but exclusions/revision changed; will fetch (resumes from existing files)"
         fi
       else
-        # Interrupted or pre-marker tree: adopt it rather than re-fetch a
-        # complete tree. hf download re-verifies; only previously-absent
-        # exclusions can change without deleting anything.
-        echo "crucible-weights: $targetDir present without marker; adopting as complete (rev=$revision)"
-        echo "$expectedMarker" > "$markerFile"
-        trap - EXIT
-        write_metric complete
-        exit 0
+        # A directory without the completion marker is NOT trusted as
+        # complete: a crash between creating the tree and writing the marker
+        # leaves an arbitrary partial there. Fall through to hf download,
+        # which verifies and resumes from the existing files; the marker is
+        # written only after that download succeeds.
+        echo "crucible-weights: $targetDir present without marker; re-verifying via download (resumes from existing files)"
       fi
     fi
 
@@ -316,11 +314,10 @@ let
     ln -s "$targetDir" "$tmpLink"
     mv -T "$tmpLink" "$currentLink"
     echo "crucible-weights: $currentLink -> $targetDir"
-
-    # Prune AGAIN after the flip, so retention is enforced even for
-    # versionsToKeep=1: a pre-fetch prune can never remove the tree that is
-    # still live, and after the flip the staged tree IS the live one.
-    prune $((versionsToKeep - 1)) "$revision"
+    # The swap succeeded, so the live revision IS the new one; every metric
+    # written from here (including the final `complete`) must report it,
+    # not the pre-flip target.
+    active="$revision"
 
     trap - EXIT
 
@@ -343,6 +340,15 @@ let
         fi
       done
     fi
+
+    # Prune only AFTER the restart succeeded and the units are verified
+    # active: the pre-flip tree is rollback material the server may still be
+    # running on, so deleting it earlier could strand a failed switch with no
+    # way back. Now the new revision is proven live and retention governs
+    # again — protecting just the live tree still enforces the setting even
+    # for versionsToKeep=1 (the old tree becomes the next bump's victim).
+    prune $((versionsToKeep - 1)) "$revision"
+
     write_metric complete
 
     # A bump that landed while this fetch was running is not silently dropped.
