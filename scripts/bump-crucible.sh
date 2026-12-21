@@ -197,9 +197,18 @@ hf_head_sha() {
 # --- nixos/module.nix -------------------------------------------------------
 # The image option's default line. --image rewrites it with the same shape
 # plus a capture group around the `default = ` prefix.
+
+# image_repo_re: $IMAGE_REPO as a sed ERE fragment. IMAGE_REPO is a fixed
+# literal from this script (not operator input); only "." is a metacharacter
+# in it, and escaping it keeps the match exact rather than any-char.
+image_repo_re() {
+  printf '%s' "${IMAGE_REPO//./\\.}"
+}
+
 image_default() {
-  local matches count
-  matches="$(sed -nE 's|^[[:space:]]*default = "(ghcr\.io/jaedync/crucible-strix-halo:[^"]*)";$|\1|p' "$MODULE")"
+  local matches count repo_re
+  repo_re="$(image_repo_re)"
+  matches="$(sed -nE "s|^[[:space:]]*default = \"(${repo_re}:[^\"]*)\";\$|\1|p" "$MODULE")"
   if [ -z "$matches" ]; then
     die "no image default line found in nixos/module.nix"
   fi
@@ -234,8 +243,14 @@ USAGE
 }
 
 check_image() {
-  local pinned ref digest live
-  pinned="$(image_default)"
+  local pinned ref digest live rc=0
+  # errexit is suspended inside check_all (it runs on the left of ||), so a
+  # failing image_default would leave $pinned empty and the case below would
+  # report a false ok(tag). Propagate the failure as a tooling error instead.
+  pinned="$(image_default)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
   case "$pinned" in
     *@sha256:*)
       ref="${pinned%%@*}"
@@ -366,7 +381,10 @@ image_mode() {
   full="${IMAGE_REPO}:${tag}@${GHCR_DIGEST}"
 
   # Rewrite the image option default in place. Nothing else on the line moves.
-  sed -i -E "s|^([[:space:]]*default = )\"ghcr\.io/jaedync/crucible-strix-halo:[^\"]*\";|\1\"${full}\";|" "$MODULE"
+  # $full is built from the whitelisted ref and the validated digest, so it
+  # contains no sed replacement metacharacters (| & \\); repo_re escapes the
+  # only metacharacter (.) in the fixed IMAGE_REPO literal.
+  sed -i -E "s|^([[:space:]]*default = )\"$(image_repo_re):[^\"]*\";|\1\"${full}\";|" "$MODULE"
   now="$(image_default)"
   if [ "$now" != "$full" ]; then
     die "the rewrite did not land; nixos/module.nix now says '${now}'"
@@ -378,7 +396,7 @@ image_mode() {
 }
 
 set_profile() {
-  local name="" repo="" rev="" resolved tmp
+  local name="" repo="" rev="" resolved tmp api_sha
   while [ $# -gt 0 ]; do
     case "$1" in
       --name)
@@ -425,7 +443,13 @@ set_profile() {
     # operator's own pin because a lookup failed is worse than writing it.
     http_get "${HF_API}/models/${repo}/revision/${rev}"
     case "$CURL_RC/$HTTP_STATUS" in
-      0/200) ;;
+      0/200)
+        # The endpoint answered: its .sha must be the revision we were given,
+        # matching how --check classifies a mismatch.
+        api_sha="$(jq -r '.sha // empty' < "$HTTP_BODY")"
+        if [ "$api_sha" != "$rev" ]; then
+          die "$repo resolves $rev to ${api_sha:-no sha}; refusing to write a revision the registry does not confirm"
+        fi ;;
       */404)
         die "$repo does not contain $rev; refusing to write an unresolvable revision" ;;
       *)
