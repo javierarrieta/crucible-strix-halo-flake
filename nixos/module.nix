@@ -108,13 +108,15 @@ in
 
     pull = lib.mkOption {
       type = lib.types.submodule {
+        # Interface contract: pull.enable defaults to true; mkEnableOption
+        # defaults to false, so the default is overridden here.
         options.enable = lib.mkEnableOption ''
           a oneshot unit that pulls the pinned image before start, with
           in-script retries and an "already in local storage" fallback keyed
           on the MANIFEST digest (never the config id). The role units are
           ordered after it (After=/Wants=, never Requires=): a dead registry
           must not take a running server down.
-        '';
+        '' // { default = true; };
       };
     };
 
@@ -204,7 +206,9 @@ in
     download = lib.mkOption {
       type = lib.types.submodule {
         options = {
-          enable = lib.mkEnableOption "host-side hf download of the pinned revision";
+          # Interface contract: download.enable defaults to true, so hosts
+          # get the managed versioned fetch unless they opt out.
+          enable = lib.mkEnableOption "host-side hf download of the pinned revision" // { default = true; };
 
           repo = lib.mkOption {
             type = lib.types.nullOr lib.types.str;
@@ -314,8 +318,11 @@ in
             assertion = !cfg.enable || isLoopbackBind || cfg.apiKeyFile != null;
             message = "services.crucible: bindAddress ${lib.generators.toPretty {} cfg.bindAddress} is not loopback (127.0.0.1, ::1, localhost); set services.crucible.apiKeyFile to a SOPS-provisioned key file, or bind loopback.";
           }
+          # Guarded attrsOf lookup (nixpkgs convention): an undeclared user
+          # must produce this diagnostic, not an "attribute missing" crash.
           {
-            assertion = !cfg.enable || cfg.user == "root" || config.users.users.${cfg.user}.uid != null;
+            assertion = !cfg.enable || cfg.user == "root"
+              || (lib.hasAttr cfg.user config.users.users && config.users.users.${cfg.user}.uid != null);
             message = "services.crucible: user ${lib.generators.toPretty {} cfg.user} has no declared uid. Rootless podman needs XDG_RUNTIME_DIR=/run/user/<uid>; declare users.users.${cfg.user}.uid (llm01 uses 27002 for ollama).";
           }
           {

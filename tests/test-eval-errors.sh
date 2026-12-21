@@ -70,6 +70,29 @@ eval_case() {
 HALOGEN_MODULE="$REPO/../halogen-flash-flake/nixos/module.nix"
 
 # --- positive controls -------------------------------------------------------
+# The design table pins pull.enable, download.enable and
+# download.toVersionedDir to default true; assert them explicitly.
+out="$(nix-instantiate --eval --strict --expr "
+  let
+    mod = import $REPO/nixos/module.nix;
+    ev = import <nixpkgs/nixos/lib/eval-config.nix> {
+      system = \"x86_64-linux\";
+      modules = [ mod { system.stateVersion = \"26.05\"; } ];
+    };
+    c = ev.config.services.crucible;
+  in builtins.seq c.pull.enable
+     (builtins.seq c.download.enable
+     (builtins.seq c.download.toVersionedDir
+       (if c.pull.enable && c.download.enable && c.download.toVersionedDir
+        then \"defaults-ok\" else \"defaults-wrong\")))
+" 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && [ "$out" = '"defaults-ok"' ]; then
+  ok "pull/download defaults are enabled"
+else
+  fail "expected pull.enable, download.enable, toVersionedDir defaults true, got rc=$rc:"
+  printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
+fi
+
 eval_case "crucible standalone evaluates" ok "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next"; }' \
   "should-not-match"
@@ -134,10 +157,14 @@ eval_case "::1 bind without key -> ok" ok "[]" \
   "should-not-match"
 
 # --- rootless user without a uid ---------------------------------------------
+# The missing-user case must reach the module's documented diagnostic, not a
+# generic "attribute missing" crash on the unguarded users.users lookup.
+# Anchor on the thrown error line: a bare phrase like "no declared uid" also
+# matches the source-context echo of the (unguarded) assertion's message.
 eval_case "non-root user without uid -> error" err "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
      user = "ollama"; }' \
-  "uid"
+  "error: services\.crucible: user.*no declared uid"
 eval_case "non-root user with uid -> ok" ok \
   '[ { users.users.ollama.uid = 27002; } ]' \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
