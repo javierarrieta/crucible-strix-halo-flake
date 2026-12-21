@@ -1,0 +1,97 @@
+# Test harness: render the generated systemd units for this module as one
+# comparable string, so a caller can diff it across two values of
+# `services.crucible.download.revision` (or `image`, or `modelProfile`).
+#
+# Why this exists: switch-to-configuration stops and restarts any unit whose
+# generated text changed. If any unit's text embeds the revision, a weights
+# bump restarts it, and the inference server loses its weights load for the
+# whole fetch. Byte-identical unit text across revisions is what makes a bump
+# a non-event for the running server. Whole units are dumped rather than a
+# hand-picked attribute list on purpose: a check that names only the fields
+# the author thought of cannot catch a leak through one they did not.
+{
+  rev ? null,
+  profile ? "flash-next",
+  image ? null,
+  pull ? null,
+  user ? null,
+  toVersioned ? true,
+  versionsToKeep ? 2,
+  metricsDir ? "",
+}:
+let
+  lib = import (toString <nixpkgs> + "/lib");
+  mod = import ../nixos/module.nix;
+  ev = import (toString <nixpkgs> + "/nixos/lib/eval-config.nix") {
+    system = "x86_64-linux";
+    modules = [
+      mod
+      {
+        services.crucible = {
+          enable = true;
+          modelsBaseDir = "/var/lib/crucible-models";
+          modelProfile = profile;
+          download = {
+            enable = true;
+            toVersionedDir = toVersioned;
+            versionsToKeep = versionsToKeep;
+          } // (if rev != null then { revision = rev; } else { });
+          metricsTextfileDir = metricsDir;
+        } // (if image != null then { inherit image; } else { }) // (
+          if pull != null then { pull.enable = pull; } else { }
+        ) // (if user != null then { inherit user; } else { });
+      }
+      # A declared uid on purpose. With none, `config.users.users.<u>.uid` is
+      # null and the module renders XDG_RUNTIME_DIR=/run/user/ — root's
+      # directory, which rootless podman cannot use (halogen's null-uid
+      # lesson). Hosts pin a real id (llm01: 27002), so the harness does too.
+      (lib.optionalAttrs (user != null) { users.users.${user}.uid = 27002; })
+    ];
+  };
+
+  dumpSection =
+    prefix: sect:
+    builtins.concatStringsSep "\n" (
+      map
+        (k: "${prefix}_${k}=${builtins.toString (builtins.getAttr k sect)}")
+        (builtins.sort builtins.lessThan (builtins.attrNames sect))
+    );
+
+  dumpUnit =
+    name:
+    let
+      u = ev.config.systemd.services.${name} or { };
+      svcCfg = u.serviceConfig or { };
+      unitCfg = u.unitConfig or { };
+      p = builtins.replaceStrings [ "-" ] [ "_" ] name;
+    in
+    ''
+      ### UNIT ${name}
+      ${p}_description=${u.description or ""}
+      ${p}_after=${builtins.toString (u.after or [ ])}
+      ${p}_before=${builtins.toString (u.before or [ ])}
+      ${p}_requires=${builtins.toString (u.requires or [ ])}
+      ${p}_wants=${builtins.toString (u.wants or [ ])}
+      ${p}_wantedBy=${builtins.toString (u.wantedBy or [ ])}
+      ${p}_partOf=${builtins.toString (u.partOf or [ ])}
+      ${dumpSection "${p}_UNIT" unitCfg}
+      ${dumpSection "${p}_CFG" svcCfg}
+    '';
+
+  pathUnit = ev.config.systemd.paths."crucible-weights" or { };
+  pathCfg = pathUnit.pathConfig or { };
+in
+''
+  ### PROFILE=${profile} TOVERSIONED=${if toVersioned then "true" else "false"}
+  PINNED_IMAGE=${ev.config.services.crucible.image}
+  RUN_IMAGE=${if ev.config.services.crucible.pull.enable then "local" else "pinned"}
+  ${dumpUnit "crucible"}
+  ${dumpUnit "crucible-weights"}
+  ${dumpUnit "crucible-pull"}
+  ### PATH crucible-weights
+  PATH_description=${pathUnit.description or ""}
+  PATH_wantedBy=${builtins.toString (pathUnit.wantedBy or [ ])}
+  ${dumpSection "PATH_CFG" pathCfg}
+  ### ETC
+  ETC_TARGET=${ev.config.environment.etc."crucible/target-revision".text or "<none>"}
+''

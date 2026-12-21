@@ -62,6 +62,222 @@ let
   # helper lookup).
   podmanPkg =
     if cfg.user != "root" then config.virtualisation.podman.package else pkgs.podman;
+
+  # A digest-pinned reference (name:tag@sha256:...) names immutable bytes;
+  # a bare tag does not. Split the two so the pull unit can verify local
+  # presence against the digest instead of trusting a tag that may have
+  # moved since it was reviewed.
+  imageParts =
+    let
+      parts = builtins.match "(.*)@(sha256:[0-9a-f]{64})" cfg.image;
+    in
+    if parts != null then
+      {
+        ref = builtins.elemAt parts 0;
+        digest = builtins.elemAt parts 1;
+      }
+    else
+      {
+        ref = cfg.image;
+        digest = "";
+      };
+
+  # The reference the ROLE units run. Deliberately not cfg.image: naming the
+  # reviewed digest there puts it in the role unit's ExecStart, and
+  # switch-to-configuration restarts any unit whose generated text changed.
+  # Publishing the pinned image under a constant local tag moves the digest
+  # into the pull unit alone (Task 5).
+  localImage = "localhost/crucible:pinned";
+  runImage = if cfg.pull.enable then localImage else cfg.image;
+
+  # The single role unit. Spelled out rather than derived so the restart
+  # target is obvious in the generated units.
+  roleUnitNames = [ "crucible" ];
+
+  # Shared by the role units and the pull unit. Rootless podman needs $HOME
+  # (its storage lives under it) and XDG_RUNTIME_DIR (systemd sets neither
+  # for system units with User=); root runs need neither. HF_HOME keeps hub
+  # tmp/locks next to the weights, under the PROFILE dir so pruning a version
+  # never throws away resumable metadata.
+  #
+  # Each optionals element is a one-element list, not a string: the strings
+  # are string interpolations of ints and paths, and a bare "HOME=x" element
+  # would be read as a list (string ++ list is a type error).
+  unitEnvironment =
+    [ "HF_HOME=${profileDir}/.cache" ]
+    ++ lib.optionals (cfg.user != "root") [
+      [ "HOME=${cfg.podmanHome}" ]
+      [ "XDG_RUNTIME_DIR=/run/user/${toString config.users.users.${cfg.user}.uid}" ]
+    ];
+
+  # Quote one argv element for a systemd ExecStart line (systemd splits on
+  # unquoted spaces; inside double quotes it honors \" and \\, and needs %
+  # doubled to escape specifier expansion). Same helper halogen uses.
+  sysdArg =
+    a:
+    if builtins.match "[A-Za-z0-9_@+=:,./-]*" a != null then
+      a
+    else
+      "\"${lib.replaceStrings [ "\\" "\"" "%" ] [ "\\\\" "\\\"" "%%" ] a}\"";
+
+  # The role unit's pre-start guard. Versioned: refuse to start on a missing
+  # tree (podman would happily create an empty bind source). Unversioned with
+  # downloads on: blocking fetch (halogen's unversioned pattern) — this is
+  # the one place the revision legitimately appears in unit text. Downloads
+  # off: the operator owns the dir; only require it to exist.
+  #
+  # Every path is interpolated through toString: a raw "${currentLink}" in a
+  # double-quoted string is coerced by Nix into a store path, which would
+  # silently rewrite the guard to /nix/store/...-source/... .
+  #
+  # Exclude source: ONLY cfg.download.exclude. The per-profile `exclude` field
+  # is deliberately NOT merged here, and not in the Task 4 weights script
+  # either: `profiles` is an additive catalog (host entries may be added for
+  # packs the catalog does not carry), so a per-profile glob would silently
+  # change what a *different profile* fetches, while download.exclude is the
+  # host-wide knob the operator set for this deployment. Both plan consumers
+  # read cfg.download.exclude; that is the consistent contract, not an
+  # oversight. A profile-local exclusion is a follow-up decision, not this
+  # task's scope.
+  weightsPreCheck =
+    if versionedActive then
+      "${pkgs.coreutils}/bin/test -d '${toString currentLink}'"
+    else if cfg.download.enable then
+      let
+        excludeFlags = lib.concatMapStringsSep " " (g: " --exclude '${g}'") cfg.download.exclude;
+      in
+      "${pkgs.python3Packages.huggingface-hub}/bin/hf download ${toString effectiveRepo} --revision '${toString targetRevision}' --local-dir '${toString profileDir}'${excludeFlags}"
+    else
+      "${pkgs.coreutils}/bin/test -d '${toString profileDir}'";
+
+  roleArgs =
+    let
+      # Profile defaults merged under host overrides: host keys win.
+      env = profileEntry.environment // cfg.environment;
+      argv =
+        [
+          "--name"
+          "crucible"
+          # Take over a container left by a previous run instead of failing
+          # to start (halogen's 2026-10-19 incident: a survivor held the
+          # name and every start failed with exit 125 forever).
+          "--replace"
+          # Upstream container contract (docs/DOCKER.md): GPU/GTT devices,
+          # rootless group carry, the tested seccomp setting, host ipc,
+          # unlimited memlock.
+          "--device"
+          "/dev/kfd"
+          "--device"
+          "/dev/dri"
+          "--group-add"
+          "keep-groups"
+          "--security-opt"
+          "seccomp=unconfined"
+          "--ipc=host"
+          "--ulimit"
+          "memlock=-1:-1"
+          # Read-only weights mount. Under the versioned layout the source is
+          # the `current` symlink, so the path never moves across a bump and
+          # the bind pins the inode it was created from.
+          "-v"
+          "${toString mountSource}:/models:ro"
+        ]
+        ++ lib.optionals (cfg.apiKeyFile != null) [
+          "-v"
+          "${cfg.apiKeyFile}:/run/crucible-api-key:ro"
+        ]
+        # Port publish on the DEFAULT network (never --network=host: upstream
+        # warns that host networking opens every host address with no
+        # firewall control, and Crucible's documented container mode does not
+        # need it). The container binds 0.0.0.0 because the published port is
+        # forwarded to the container address; exposure is decided by the host
+        # side of -p.
+        ++ [
+          "-p"
+          "${cfg.bindAddress}:${toString cfg.port}:${toString cfg.port}"
+        ]
+        # DNS-rebinding guard. The image ships with no Host list; this is the
+        # module's addition. Emitted before the env map so a host that sets
+        # CRUCIBLE_ALLOWED_HOSTS explicitly in `environment` wins.
+        ++ [
+          "-e"
+          "CRUCIBLE_ALLOWED_HOSTS=${lib.concatStringsSep "," cfg.allowedHosts}"
+        ]
+        ++ lib.concatMap (k: [ "-e" "${k}=${env.${k}}" ]) (lib.attrNames env)
+        # Raw pass-through, appended last among the podman options.
+        ++ cfg.extraRunArgs
+        # The image's entrypoint is `crucible serve`; the first argument is
+        # the pack directory. --host 0.0.0.0 is required in the container
+        # (docs/DOCKER.md). Profile serveArgs come after, so a host profile
+        # can add tuning; --port must equal the published container port.
+        ++ [
+          runImage
+          "/models"
+          "--host"
+          "0.0.0.0"
+          "--port"
+          (toString cfg.port)
+        ]
+        ++ profileEntry.serveArgs
+        ++ lib.optionals (cfg.apiKeyFile != null) [
+          "--api-key-file"
+          "/run/crucible-api-key"
+        ];
+    in
+    argv;
+
+  mkRoleUnit = _: {
+    description = "crucible-strix-halo inference server";
+    wantedBy = [ "multi-user.target" ];
+    after =
+      # The pull unit is a soft dependency: ordering only. A dead registry
+      # must not take a running server down.
+      (lib.optionals cfg.pull.enable [ "crucible-pull.service" ])
+      # Unversioned fetch happens in ExecStartPre; don't race DNS.
+      ++ lib.optionals (cfg.download.enable && !versionedActive) [ "network-online.target" ];
+    wants =
+      (lib.optionals (cfg.download.enable || cfg.pull.enable) [ "network-online.target" ])
+      ++ lib.optionals cfg.pull.enable [ "crucible-pull.service" ];
+    serviceConfig = {
+      User = cfg.user;
+      Environment = unitEnvironment;
+      ExecStartPre = [ weightsPreCheck ];
+      # Generous headroom only while this unit may fetch (unversioned) or
+      # load weights (minutes under the versioned layout).
+      # mkIf rather than optionalString: an empty TimeoutStartSec= is a
+      # parse failure systemd only warns about.
+      TimeoutStartSec = lib.mkIf cfg.download.enable "2d";
+      # memlock=-1:-1 (upstream contract) needs to RAISE the hard limit — a
+      # privileged operation. systemd applies this as root before switching
+      # to User=.
+      LimitMEMLOCK = "infinity";
+      # No StartLimit* on purpose: the manager default (5 starts in 10 s)
+      # never trips against RestartSec=30, so a failed weight load keeps
+      # retrying until the weights unit flips `current` and restarts it.
+      Restart = "on-failure";
+      RestartSec = "30";
+      # Stop path — the fix halogen's 2026-10-19 incident earned, designed
+      # in from the start. Upstream: the server saves conversation states on
+      # stop and can take up to ~2 minutes (docs/DOCKER.md: `docker stop -t
+      # 130`); Docker's default 10 s kills the engine mid-save. The `-`
+      # prefix: a cleanup error must not fail the unit or trip the health
+      # gate. ExecStopPost also runs after a FAILED start — that is what
+      # reaps a half-created container. Neither may be `+`-prefixed:
+      # rootless podman keeps its state in cfg.user's store. systemd applies
+      # User= and Environment= to Exec*Post too, so HOME/XDG_RUNTIME_DIR are
+      # already the values rootless podman needs.
+      ExecStop = "-${podmanPkg}/bin/podman stop -t 130 --ignore crucible";
+      ExecStopPost = "-${podmanPkg}/bin/podman rm -f --ignore crucible";
+      # Bounds ExecStop + ExecStopPost together and must exceed the -t 130
+      # drain with margin: the systemd default (90 s) would SIGKILL the save
+      # mid-flight. Pinned by tests/test-unit-invariance.sh.
+      TimeoutStopSec = "180";
+      # systemd splits ExecStart itself (no shell): flag/value pairs stay
+      # separate argv elements, each through sysdArg.
+      ExecStart =
+        "${podmanPkg}/bin/podman run ${lib.concatMapStringsSep " " sysdArg roleArgs}";
+    };
+  };
 in
 {
   options.services.crucible = {
@@ -338,6 +554,46 @@ in
             message = "services.crucible.modelProfile=${lib.generators.toPretty {} cfg.modelProfile} is not a known profile. Available: ${lib.concatStringsSep ", " profileNames}. Hosts may add entries to services.crucible.profiles.";
           }
         ];
+    })
+    (lib.mkIf cfg.enable {
+      systemd.services."crucible" = mkRoleUnit "crucible";
+    })
+    # Rootless mode support: linger keeps /run/user/<uid> alive for podman,
+    # subuid/subgid ranges are REQUIRED by rootless podman (auto-allocation
+    # only defaults on for isNormalUser — a system user like ollama needs
+    # this), and tmpfiles gives the user ownership of its storage and the
+    # weights (Z also fixes ownership of a pre-fetched tree). Same block as
+    # halogen's, with the profile dir instead of the flat models dir.
+    (lib.mkIf (cfg.enable && cfg.user != "root") {
+      users.users.${cfg.user} = {
+        linger = true;
+        autoSubUidGidRange = true;
+      };
+      security.wrappers = {
+        newuidmap = {
+          setuid = true;
+          owner = "root";
+          group = "root";
+          source = "${pkgs.shadow}/bin/newuidmap";
+        };
+        newgidmap = {
+          setuid = true;
+          owner = "root";
+          group = "root";
+          source = "${pkgs.shadow}/bin/newgidmap";
+        };
+      };
+      systemd.tmpfiles.rules = [
+        "d /run/user/${toString config.users.users.${cfg.user}.uid} 0700 ${cfg.user} ${
+          config.users.users.${cfg.user}.group
+        } - -"
+        "d ${cfg.podmanHome} 0750 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+        "d ${profileDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+        "Z ${profileDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+      ];
+    })
+    (lib.mkIf (cfg.enable && cfg.openFirewall) {
+      networking.firewall.allowedTCPPorts = [ cfg.port ];
     })
   ];
 }
