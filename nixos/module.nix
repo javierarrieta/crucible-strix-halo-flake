@@ -1,0 +1,336 @@
+# services.crucible — NixOS deployment module for crucible-strix-halo.
+#
+# Mirrors halogen-flash-flake's module shape (same author, same host family,
+# same deployment pattern) so both serving stacks read alike. The differences
+# are all load-bearing and documented at the point of use:
+#   - a multi-profile catalog (nixos/profiles.json) instead of one hard pin,
+#   - a two-line intent file (profile + revision) with a profile-mismatch
+#     guard, because a profile switch changes repo AND layout,
+#   - configurable retention (download.versionsToKeep) instead of keep-two,
+#   - port publish on the default network instead of --network=host,
+#   - a gated firewall (openFirewall) instead of unconditional,
+#   - an eval-time mutual exclusion with services.halogenFlash: GTT memory is
+#     host-wide and the two stacks cannot share it.
+{
+  lib,
+  config,
+  pkgs,
+  options,
+  ...
+}:
+let
+  cfg = config.services.crucible;
+
+  # The active catalog entry. The throwing lookup makes an unknown
+  # modelProfile an eval error listing the available names no matter which
+  # binding forces it first; the assertion below produces the same message
+  # during option merge, so hosts see it even with nothing else forced.
+  profileNames = builtins.attrNames cfg.profiles;
+  profileEntry =
+    if builtins.hasAttr cfg.modelProfile cfg.profiles
+    then cfg.profiles.${cfg.modelProfile}
+    else
+      throw "services.crucible.modelProfile=${lib.generators.toPretty {} cfg.modelProfile} is not a known profile. Available: ${lib.concatStringsSep ", " profileNames}. Hosts may add entries to services.crucible.profiles.";
+
+  # The versioned layout only exists when the module is the one fetching.
+  # With downloads off (or unversioned), the operator owns the profile dir,
+  # so mount it directly and the role unit's ExecStartPre fetches it
+  # (blocking, halogen's unversioned pattern).
+  versionedActive = cfg.download.enable && cfg.download.toVersionedDir;
+
+  profileDir = "${cfg.modelsBaseDir}/${cfg.modelProfile}";
+  versionsDir = "${profileDir}/versions";
+  currentLink = "${profileDir}/current";
+
+  # What the container actually mounts as /models. Constant under the
+  # versioned layout (that constancy is the whole point); the raw profile
+  # dir otherwise.
+  mountSource = if versionedActive then currentLink else profileDir;
+
+  # Explicit download.repo/revision override the active profile's values.
+  effectiveRepo =
+    if cfg.download.repo != null then cfg.download.repo else profileEntry.repo;
+  targetRevision =
+    if cfg.download.revision != null then cfg.download.revision else profileEntry.revision;
+
+  # Loopback means 127.0.0.1, ::1, or localhost (the design's Security
+  # section). Anything else is a routable bind and requires a key file.
+  isLoopbackBind = builtins.elem cfg.bindAddress [ "127.0.0.1" "::1" "localhost" ];
+
+  # Rootless podman needs the setuid newuidmap/newgidmap: same reasoning as
+  # halogen (virtualisation.podman.package bakes /run/wrappers into the
+  # helper lookup).
+  podmanPkg =
+    if cfg.user != "root" then config.virtualisation.podman.package else pkgs.podman;
+in
+{
+  options.services.crucible = {
+    enable = lib.mkEnableOption
+      "crucible-strix-halo, the ROCm inference server for AMD Strix Halo (gfx1151)";
+
+    user = lib.mkOption {
+      type = lib.types.str;
+      default = "root";
+      description = ''
+        systemd User= for the units. Non-root means rootless podman: linger,
+        subuid/subgid ranges, setuid helpers and tmpfiles are all handled here,
+        as in halogen-flash's module. The weights sync unit and the pull unit
+        are the exception: they always run as root, because they restart the
+        role units via systemctl try-restart, which a non-root user cannot do.
+      '';
+    };
+
+    podmanHome = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/crucible";
+      description = ''
+        $HOME for the units in rootless mode: image layers and stray podman
+        state. Unused for root runs. Put it on a big volume.
+      '';
+    };
+
+    image = lib.mkOption {
+      type = lib.types.str;
+      default = "ghcr.io/jaedync/crucible-strix-halo:v0.51.4@sha256:c746345b848183f8a91b930df84fc1c005318b6856db5e8c2cb6b14d619d5baa";
+      description = ''
+        Full container-image reference, digest-pinned
+        (name:tag@sha256:<digest>). With pull.enable = true the pull unit
+        fetches it and publishes it under the constant local tag
+        localhost/crucible:pinned that the role units run, so the digest is
+        confined to the pull unit: a digest in the role unit's ExecStart would
+        put the download inside the outage. With pull.enable = false the role
+        units run this reference directly.
+        A bare tag is allowed but warned against (mutable; the offline
+        fallback then only means "a tag exists locally").
+        scripts/bump-crucible.sh writes the pinned form.
+      '';
+    };
+
+    pull = lib.mkOption {
+      type = lib.types.submodule {
+        options.enable = lib.mkEnableOption ''
+          a oneshot unit that pulls the pinned image before start, with
+          in-script retries and an "already in local storage" fallback keyed
+          on the MANIFEST digest (never the config id). The role units are
+          ordered after it (After=/Wants=, never Requires=): a dead registry
+          must not take a running server down.
+        '';
+      };
+    };
+
+    modelsBaseDir = lib.mkOption {
+      type = lib.types.str;
+      example = "/var/lib/crucible-models";
+      description = ''
+        Base directory for the weights. The mounted path is
+        <modelsBaseDir>/<modelProfile>/current when download.toVersionedDir,
+        else <modelsBaseDir>/<modelProfile>. Required.
+      '';
+    };
+
+    modelProfile = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = ''
+        Selects one built-in (or host-defined) profile from `profiles`.
+        An unknown or unset name is an eval error listing the available ones.
+      '';
+    };
+
+    profiles = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule ({ config, ... }: {
+        options = {
+          label = lib.mkOption { type = lib.types.str; description = "Human-readable one-liner."; };
+          repo = lib.mkOption { type = lib.types.str; description = "Hugging Face repo (owner/name)."; };
+          revision = lib.mkOption { type = lib.types.str; description = "Pinned revision: commit sha or ref."; };
+          exclude = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = "hf download --exclude globs.";
+          };
+          environment = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+            description = "Extra CRUCIBLE_* env for the container.";
+          };
+          serveArgs = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = "Arguments after the pack path, passed to crucible serve.";
+          };
+        };
+      }));
+      default = builtins.fromJSON (builtins.readFile ./profiles.json);
+      description = ''
+        The model catalog. Built-ins from nixos/profiles.json merged with host
+        definitions: a host entry merges field-by-field over the built-in one,
+        and hosts may add new entries for packs the catalog does not carry.
+      '';
+    };
+
+    port = lib.mkOption {
+      type = lib.types.port;
+      default = 8790;
+      description = "Host port for the OpenAI-compatible endpoint (upstream's default; deliberately not halogen's 8731).";
+    };
+
+    bindAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1";
+      description = ''
+        Address the published port binds. Loopback means 127.0.0.1, ::1, or
+        localhost. A routable address requires apiKeyFile (eval error
+        otherwise). Known caveat: rootless pasta's published-port forwarding
+        may not bind a non-loopback address correctly; for a routable bind
+        either verify on the host or put a reverse proxy in front of a
+        loopback publish.
+      '';
+    };
+
+    apiKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        SOPS-provisioned API key file, mounted read-only and passed as
+        --api-key-file. Required when bindAddress is not loopback. With a key
+        file, every request except GET /health needs the key, even with the
+        image's CRUCIBLE_CONTAINER_OPEN_BIND=1. The server refuses a key file
+        owned by another user (exit 78); under rootless podman the container
+        user root maps to the host user, so the module never passes --user and
+        the file must be owned by the service user.
+      '';
+    };
+
+    download = lib.mkOption {
+      type = lib.types.submodule {
+        options = {
+          enable = lib.mkEnableOption "host-side hf download of the pinned revision";
+
+          repo = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Override the active profile's repo.";
+          };
+
+          revision = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              Override the active profile's pinned revision. Must be
+              non-empty when set (eval error otherwise): the design mandates
+              pinned revisions.
+            '';
+          };
+
+          toVersionedDir = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = ''
+              Versioned layout with a current symlink. false mounts the
+              profile dir directly; the role unit's ExecStartPre fetches it
+              (blocking), and the intent file and path unit are not emitted.
+            '';
+          };
+
+          exclude = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = "hf download --exclude globs (e.g. skipping unused pack variants).";
+          };
+
+          versionsToKeep = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 2;
+            description = ''
+              Total revision trees kept: the live tree plus at most
+              versionsToKeep - 1 rollback trees; the tree being staged is
+              additionally protected during a fetch. 1 is legal and means "no
+              rollback tree" — that removes instant rollback (the health
+              gate's rollback-then-redeploy path needs the old tree).
+            '';
+          };
+        };
+      };
+    };
+
+    environment = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Extra CRUCIBLE_* env for the container, merged over the profile's defaults. Host keys win.";
+    };
+
+    extraRunArgs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Raw podman-run arguments, appended last (before the image reference).";
+    };
+
+    allowedHosts = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "localhost" "127.0.0.1" "[::1]" ];
+      description = ''
+        CRUCIBLE_ALLOWED_HOSTS value (Host-header / DNS-rebinding guard).
+        The image ships with no Host list; this loopback default is the
+        module's addition. Add a reverse proxy's name here deliberately.
+        IPv6 literals appear in Host headers bracketed, hence "[::1]".
+      '';
+    };
+
+    openFirewall = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Open port in the NixOS firewall. Diverges from halogen, which opens unconditionally; gated here.";
+    };
+
+    metricsTextfileDir = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = ''
+        Directory for the node exporter textfile collector. The weights sync
+        writes crucible-weights.prom here on every run. Empty (default)
+        disables metrics.
+      '';
+    };
+  };
+
+  config = lib.mkMerge [
+    (lib.mkIf cfg.enable {
+      assertions =
+        let
+          # The mutual-exclusion assert first checks that the halogenFlash
+          # option tree exists, so crucible evaluates standalone.
+          # nixos-configurations wires both flakes as inputs, so both trees
+          # are visible in one evaluation and the assert has real teeth.
+          halogenTreeVisible = lib.hasAttrByPath [ "services" "halogenFlash" ] options;
+        in
+        lib.optionals (halogenTreeVisible) [
+          {
+            assertion = !cfg.enable || !config.services.halogenFlash.enable;
+            message = "services.crucible and services.halogenFlash are mutually exclusive: GTT memory is host-wide (amdgpu.gttsize) and each stack wants 50-120+ GiB of the same ~124 GiB usable pool. Disable one of them.";
+          }
+        ]
+        ++ [
+          {
+            assertion = !cfg.enable || isLoopbackBind || cfg.apiKeyFile != null;
+            message = "services.crucible: bindAddress ${lib.generators.toPretty {} cfg.bindAddress} is not loopback (127.0.0.1, ::1, localhost); set services.crucible.apiKeyFile to a SOPS-provisioned key file, or bind loopback.";
+          }
+          {
+            assertion = !cfg.enable || cfg.user == "root" || config.users.users.${cfg.user}.uid != null;
+            message = "services.crucible: user ${lib.generators.toPretty {} cfg.user} has no declared uid. Rootless podman needs XDG_RUNTIME_DIR=/run/user/<uid>; declare users.users.${cfg.user}.uid (llm01 uses 27002 for ollama).";
+          }
+          {
+            assertion = !cfg.enable || cfg.download.revision == null || cfg.download.revision != "";
+            message = "services.crucible.download.revision must be non-empty: the design mandates pinned revisions. Leave it null to use the active profile's revision.";
+          }
+          {
+            assertion = !cfg.enable || cfg.download.versionsToKeep >= 1;
+            message = "services.crucible.download.versionsToKeep must be >= 1.";
+          }
+          {
+            assertion = !cfg.enable || builtins.hasAttr cfg.modelProfile cfg.profiles;
+            message = "services.crucible.modelProfile=${lib.generators.toPretty {} cfg.modelProfile} is not a known profile. Available: ${lib.concatStringsSep ", " profileNames}. Hosts may add entries to services.crucible.profiles.";
+          }
+        ];
+    })
+  ];
+}
