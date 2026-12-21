@@ -100,14 +100,15 @@ let
   # tmp/locks next to the weights, under the PROFILE dir so pruning a version
   # never throws away resumable metadata.
   #
-  # Each optionals element is a one-element list, not a string: the strings
-  # are string interpolations of ints and paths, and a bare "HOME=x" element
-  # would be read as a list (string ++ list is a type error).
+  # A flat list of strings, matching the declared interface. The elements are
+  # double-quoted interpolations of a path and an int: Nix renders those in
+  # place as plain text (no store coercion), so each element stays a plain
+  # "KEY=value" string.
   unitEnvironment =
     [ "HF_HOME=${profileDir}/.cache" ]
     ++ lib.optionals (cfg.user != "root") [
-      [ "HOME=${cfg.podmanHome}" ]
-      [ "XDG_RUNTIME_DIR=/run/user/${toString config.users.users.${cfg.user}.uid}" ]
+      "HOME=${cfg.podmanHome}"
+      "XDG_RUNTIME_DIR=/run/user/${toString config.users.users.${cfg.user}.uid}"
     ];
 
   # Quote one argv element for a systemd ExecStart line (systemd splits on

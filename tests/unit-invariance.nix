@@ -63,7 +63,10 @@ let
       u = ev.config.systemd.services.${name} or { };
       svcCfg = u.serviceConfig or { };
       unitCfg = u.unitConfig or { };
-      p = builtins.replaceStrings [ "-" ] [ "_" ] name;
+      # Uppercase, `-` -> `_`: the Task 4-5 pins grep `CRUCIBLE_CFG_*` /
+      # `CRUCIBLE_WEIGHTS_*` / `CRUCIBLE_PULL_*` prefixes, so the casing is
+      # part of the harness contract.
+      p = lib.strings.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] name);
     in
     ''
       ### UNIT ${name}

@@ -36,9 +36,10 @@ render() { # extra args to the harness attrset
 R="$(render "rev = \"$REV_A\"")"
 [ -n "$R" ] || { fail "harness failed to evaluate"; nix-instantiate --eval --raw --expr "import ./tests/unit-invariance.nix { rev = \"$REV_A\"; }"; exit 1; }
 
-# The dump prefixes are the unit name with `-` -> `_`, so `crucible` units
-# emit `crucible_CFG_*` (lowercase), not `CRUCIBLE_CFG_*`.
-execstop="$(printf '%s\n' "$R" | grep '^crucible_CFG_ExecStop=' || true)"
+# The dump prefixes are the unit name uppercased with `-` -> `_`, so
+# `crucible` units emit `CRUCIBLE_CFG_*` — the casing the Task 4-5 pins
+# build on.
+execstop="$(printf '%s\n' "$R" | grep '^CRUCIBLE_CFG_ExecStop=' || true)"
 case "$execstop" in
   *'-/bin/podman stop -t 130 --ignore crucible'*|*'/bin/podman stop -t 130 --ignore crucible'*)
     # The leading `-` may or may not survive the dump verbatim; check both the
@@ -46,7 +47,9 @@ case "$execstop" in
     ok "ExecStop present" ;;
   *) fail "ExecStop missing or malformed: $execstop";;
 esac
-printf '%s\n' "$R" | grep -q -- 'ExecStop=-' \
+# Anchored at the attribute name and start of line: an unanchored 'ExecStop=-'
+# could in principle be satisfied by the ExecStopPost line.
+printf '%s\n' "$R" | grep -q -- '^CRUCIBLE_CFG_ExecStop=-' \
   && ok "ExecStop is -prefixed (cleanup error cannot fail the unit)" \
   || fail "ExecStop is not -prefixed"
 printf '%s\n' "$R" | grep -q -- '-t 130 --ignore crucible' \
@@ -55,7 +58,7 @@ printf '%s\n' "$R" | grep -q -- '-t 130 --ignore crucible' \
 printf '%s\n' "$R" | grep -q 'ExecStopPost=-.*podman rm -f --ignore crucible' \
   && ok "ExecStopPost backstop present and -prefixed" \
   || fail "ExecStopPost missing/malformed"
-tss="$(printf '%s\n' "$R" | grep -o 'crucible_CFG_TimeoutStopSec=[0-9]*' | cut -d= -f2)"
+tss="$(printf '%s\n' "$R" | grep -o 'CRUCIBLE_CFG_TimeoutStopSec=[0-9]*' | cut -d= -f2)"
 [ "${tss:-0}" -gt 130 ] \
   && ok "TimeoutStopSec ($tss) exceeds the 130 s drain" \
   || fail "TimeoutStopSec ($tss) does not exceed the drain"
