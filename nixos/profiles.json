@@ -1,0 +1,137 @@
+{
+  "nemochonk": {
+    "label": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), ~64 GB",
+    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+    "exclude": [],
+    "environment": {},
+    "serveArgs": ["--streams", "4", "--ctx", "262144"]
+  },
+  "qwen4": {
+    "label": "Qwen4-35B-A3B EXL3 4.08 HQ, ~31 GB",
+    "repo": "heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq",
+    "revision": "dcb026fade48763e2fa70eb56e6fb477589dee81",
+    "exclude": [],
+    "environment": { "CRUCIBLE_PLE_HOST": "1" },
+    "serveArgs": []
+  },
+  "qwen4-4.5": {
+    "label": "Qwen4-35B-A3B EXL3 4.5, ~39 GB",
+    "repo": "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw",
+    "revision": "c563230fb973fe105520c9b9fcbef5a521e36611",
+    "exclude": [],
+    "environment": { "CRUCIBLE_PLE_HOST": "1" },
+    "serveArgs": []
+  },
+  "qwen4-5.05": {
+    "label": "Qwen4-35B-A3B EXL3 5.05, ~46 GB",
+    "repo": "ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw",
+    "revision": "713a5ea2d242bcf4aa33e612f6c4de72129c4ab2",
+    "exclude": [],
+    "environment": { "CRUCIBLE_PLE_HOST": "1" },
+    "serveArgs": []
+  },
+  "flash-next": {
+    "label": "Qwen3.8-Flash-Next EXL3 4.05, ~110 GB",
+    "repo": "turboderp/Qwen3.8-Flash-Next-exl3",
+    "revision": "4.05bpw_h6_ng6",
+    "exclude": [],
+    "environment": {
+      "CRUCIBLE_PLE_HOST": "1",
+      "CRUCIBLE_COMPACT_STATE": "1",
+      "CRUCIBLE_PLE_FETCH": "1",
+      "CRUCIBLE_DRAFT_HEAD": "q2",
+      "CRUCIBLE_DRAFT_CHAIN": "hc8,lead",
+      "CRUCIBLE_PF_LAUNCH_ROWS": "16384+128",
+      "CRUCIBLE_EXACT_RESUME": "1",
+      "CRUCIBLE_TWIN": "1"
+    },
+    "serveArgs": [
+      "--streams", "4", "--ctx", "262144", "--prefill", "4096",
+      "--conversation-cache-mib", "9700", "--host-reserve-mib", "11264",
+      "--vision"
+    ]
+  },
+  "flash-next-96g": {
+    "label": "Qwen3.8-Flash-Next EXL3 3.05, ~90 GB",
+    "repo": "turboderp/Qwen3.8-Flash-Next-exl3",
+    "revision": "3.05bpw_h5_ng5",
+    "exclude": [],
+    "environment": {
+      "CRUCIBLE_PLE_HOST": "1",
+      "CRUCIBLE_COMPACT_STATE": "1",
+      "CRUCIBLE_PLE_FETCH": "1",
+      "CRUCIBLE_DRAFT_HEAD": "q2",
+      "CRUCIBLE_DRAFT_CHAIN": "hc8,lead",
+      "CRUCIBLE_PF_LAUNCH_ROWS": "16384+128",
+      "CRUCIBLE_EXACT_RESUME": "1",
+      "CRUCIBLE_TWIN": "1"
+    },
+    "serveArgs": []
+  },
+  "flash-next-4.18": {
+    "label": "Qwen3.8-Flash-Next EXL3 4.18, ~125 GB",
+    "repo": "turboderp/Qwen3.8-Flash-Next-exl3",
+    "revision": "4.18bpw_h6_ng8",
+    "exclude": [],
+    "environment": {
+      "CRUCIBLE_PLE_HOST": "1",
+      "CRUCIBLE_COMPACT_STATE": "1",
+      "CRUCIBLE_PLE_FETCH": "1",
+      "CRUCIBLE_DRAFT_HEAD": "q2",
+      "CRUCIBLE_DRAFT_CHAIN": "hc8,lead",
+      "CRUCIBLE_PF_LAUNCH_ROWS": "16384+128",
+      "CRUCIBLE_EXACT_RESUME": "1",
+      "CRUCIBLE_TWIN": "1"
+    },
+    "serveArgs": []
+  },
+  "inkling2": {
+    "label": "Inkling-2-Mini EXL3 4.09 SAGE, ~16 GB",
+    "repo": "r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3",
+    "revision": "53d55f05b1cb6988e24f55326eae47a2928703f8",
+    "exclude": [],
+    "environment": {},
+    "serveArgs": []
+  },
+  "inkling2-5.10": {
+    "label": "Inkling-2-Mini EXL3 5.10, ~20 GB",
+    "repo": "turboderp/Inkling-2-Mini-exl3",
+    "revision": "sc_5.10bpw",
+    "exclude": [],
+    "environment": {},
+    "serveArgs": []
+  },
+  "glm5": {
+    "label": "GLM-5.3-Flash EXL3 2.60, ~109 GB",
+    "repo": "turboderp/GLM-5.3-Flash-exl3",
+    "revision": "sc_2.60bpw",
+    "exclude": [],
+    "environment": {},
+    "serveArgs": []
+  },
+  "glm5-91g": {
+    "label": "GLM-5.3-Flash EXL3 91 GB pack, ~98 GB",
+    "repo": "tekosML/GLM-5.3-Flash-EXL3-91GB",
+    "revision": "fccd22498300804272b6eb7df8e3d4b0b4d4ee67",
+    "exclude": [],
+    "environment": {},
+    "serveArgs": []
+  },
+  "deepseek": {
+    "label": "DeepSeek-V4.1-Flash 1214 EXL3 1.60, ~328 GB + 189 GiB NVMe",
+    "repo": "tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw",
+    "revision": "4c50e518102133f3b071141087be2ba2f303ed09",
+    "exclude": [],
+    "environment": { "CRUCIBLE_PLE_HOST": "1" },
+    "serveArgs": []
+  },
+  "deepseek-1017": {
+    "label": "DeepSeek-V4.1-Flash 1017 EXL3 1.68, ~333 GB + 189 GiB NVMe",
+    "repo": "turboderp/DeepSeek-V4.1-Flash-1017-exl3",
+    "revision": "1.68bpw",
+    "exclude": [],
+    "environment": { "CRUCIBLE_PLE_HOST": "1" },
+    "serveArgs": []
+  }
+}
