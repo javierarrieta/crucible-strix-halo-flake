@@ -309,16 +309,69 @@ printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_UNIT_StartLimitIntervalSec=600$' \
   && ok "pull StartLimitIntervalSec=600 in [Unit]" || fail "pull StartLimitIntervalSec wrong"
 printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_CFG_TimeoutStartSec=30min$' \
   && ok "pull TimeoutStartSec=30min" || fail "pull timeout wrong"
+printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_CFG_Restart=on-failure$' \
+  && ok "pull Restart=on-failure (a pull killed by the timeout still retries)" || fail "pull Restart wrong"
 printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_CFG_RestartSec=60$' \
   && ok "pull RestartSec=60" || fail "pull RestartSec wrong"
 printf '%s\n' "$PA" | grep -qx 'CRUCIBLE_PULL_CFG_User=root' \
   && ok "pull unit runs as root (drops for podman, restarts as root)" || fail "pull unit not root"
+printf '%s\n' "$PA" | grep -qx 'CRUCIBLE_PULL_CFG_StateDirectory=crucible-pull' \
+  && ok "pull StateDirectory=crucible-pull (root-owned marker dir)" || fail "pull StateDirectory wrong"
+
+# The pull unit's Environment is the contract tests/test-pull-script.sh runs
+# against: that harness injects these names by hand, so nothing else in the
+# suite would notice a renamed or dropped one. serviceConfig attributes dump
+# space-joined on one line under the uppercase prefix (the committed harness
+# contract), so each name is matched as a whole space-delimited token: an
+# unanchored substring check would let CRUCIBLE_LOCAL_IMAGE stand in for
+# CRUCIBLE_IMAGE.
+pull_env="$(printf '%s\n' "$PA" | sed -n 's/^CRUCIBLE_PULL_CFG_Environment=//p')"
+if [ -n "$pull_env" ]; then
+  ok "pull unit carries an Environment list"
+else
+  fail "pull unit has no CRUCIBLE_PULL_CFG_Environment line"
+fi
+env_has() { # environment-line name=value
+  printf ' %s' "$1" | grep -qF -- " $2"
+}
+for kv in \
+  "CRUCIBLE_IMAGE=$IMG_A" \
+  "CRUCIBLE_DIGEST=${IMG_A#*@}" \
+  "CRUCIBLE_LOCAL_IMAGE=localhost/crucible:pinned" \
+  "CRUCIBLE_SERVICE_USER=root" \
+  "CRUCIBLE_STATE_DIR=/var/lib/crucible-pull"; do
+  if env_has "$pull_env" "$kv"; then ok "pull Environment: $kv"; else fail "pull Environment missing $kv"; fi
+done
+
+# The drop target must be the DECLARED service user, not a hardcoded one: the
+# root-only render above cannot tell the two apart, so render rootless too and
+# require the name the script drops to. User= stays root — the unit needs root
+# for the try-restart and drops only for podman.
+PR="$(render "rev = \"$REV_A\"; pull = true; image = \"$IMG_A\"; user = \"ollama\"")"
+pr_env="$(printf '%s\n' "$PR" | sed -n 's/^CRUCIBLE_PULL_CFG_Environment=//p')"
+if env_has "$pr_env" "CRUCIBLE_SERVICE_USER=ollama"; then
+  ok "rootless: pull drops to the declared service user"
+else
+  fail "rootless: CRUCIBLE_SERVICE_USER is not the declared user ($pr_env)"
+fi
+printf '%s\n' "$PR" | grep -qx 'CRUCIBLE_PULL_CFG_User=root' \
+  && ok "rootless: pull unit is still root" || fail "rootless: pull unit stopped being root"
 
 # --- pull.enable=false: the role units run the image directly ---------------
-NP="$(render "rev = \"$REV_A\"; pull = false")"
+# Digest-independent on purpose: the old needle hardcoded the current image's
+# digest, which kept passing (and proved nothing about the indirection) after
+# the default image moved. Render an image instead, and require the role unit
+# to run whatever the harness reports as services.crucible.image.
+NP="$(render "rev = \"$REV_A\"; pull = false; image = \"$IMG_B\"")"
 rn="$(role_section "$NP")"
-printf '%s\n' "$rn" | grep -q 'CFG_ExecStart=.*sha256:c746345b' \
-  && ok "pull off: role unit runs the digest-pinned image directly" || fail "pull off: role unit does not run cfg.image"
+npin="$(printf '%s\n' "$NP" | sed -n 's/^PINNED_IMAGE=//p')"
+if [ -z "$npin" ]; then
+  fail "pull off: harness reported no PINNED_IMAGE"
+elif printf '%s\n' "$rn" | grep '^CRUCIBLE_CFG_ExecStart=' | grep -qF -- "$npin"; then
+  ok "pull off: role unit runs cfg.image directly ($npin)"
+else
+  fail "pull off: role unit does not run cfg.image ($npin)"
+fi
 if printf '%s\n' "$NP" | grep -q 'CRUCIBLE_PULL_CFG_ExecStart'; then
   fail "pull off: pull unit must not be emitted"
 else

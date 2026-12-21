@@ -52,6 +52,10 @@ mkdir -p "$STUB" "$STATE" "$LOCALDIR" "$IDSDIR"
 # Must match `localImage` in nixos/module.nix; pinned below so a rename cannot
 # drift silently past this file.
 LOCAL_IMAGE="localhost/crucible:pinned"
+# The user the unit declares and the script must drop to for podman. One place,
+# used both as the injected CRUCIBLE_SERVICE_USER and as the asserted runuser
+# target, so the two cannot drift apart.
+SERVICE_USER="ollama"
 IMAGE="ghcr.io/jaedync/crucible-strix-halo:v0.51.4@sha256:$(printf 'a%.0s' $(seq 64))"
 DIGEST="sha256:$(printf 'a%.0s' $(seq 64))"
 PINNED_ID="sha256:$(printf 'b%.0s' $(seq 64))"   # the image's config id: a
@@ -200,14 +204,23 @@ case "$1" in
         log inspect "$ref"
         f="$WORK/ids/$(enc "$ref")"
         [ -f "$f" ] && cat "$f" || { echo "no such image" >&2; exit 1; } ;;
-      *) log image "$2" "$3"; exit 1 ;;
+      *)
+        log image "$2" "$3"
+        printf 'unexpected podman image subcommand: %s\n' "$*" >> "$WORK/error.log"
+        exit 1 ;;
     esac ;;
   tag)
     log tag "$2" "$3"
     exit 0 ;;
   *)
+    # A subcommand the script has no business calling. Record it and fail
+    # LOUDLY: an `exit 0` catch-all would let the unknown call pass as
+    # success, and every later assertion in the case would then be reasoning
+    # about a run that never happened. error.log is wiped by reset(), so a
+    # trip here is reported against the case that caused it.
     log "$@"
-    exit 0 ;;
+    printf 'unexpected podman call: %s\n' "$*" >> "$WORK/error.log"
+    exit 1 ;;
 esac
 STUB
 
@@ -270,16 +283,18 @@ systemctl_argv() {
 
 enc_ref() { printf '%s' "${1//\//%}"; }
 
-# The unit supplies these through Environment= (test-unit-invariance.sh pins
-# the presence of CRUCIBLE_IMAGE/DIGEST/LOCAL_IMAGE/SERVICE_USER/STATE_DIR on
-# the unit); this harness injects the same contract to run the script.
+# The unit supplies these through Environment=; test-unit-invariance.sh pins
+# each of the five names AND its value on the CRUCIBLE_PULL_CFG_Environment
+# line, plus StateDirectory=crucible-pull, so a name renamed or dropped there
+# cannot pass unnoticed. This harness injects the same contract to run the
+# script.
 run_script() { # image digest
   : > "$CALLS"; : > "$CALLS_SYSTEMCTL"
   HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK/xdg" \
   WORK="$WORK" CALLS="$CALLS" CALLS_SYSTEMCTL="$CALLS_SYSTEMCTL" \
   CRUCIBLE_STATE_DIR="$STATE" \
   CRUCIBLE_IMAGE="$1" CRUCIBLE_DIGEST="$2" \
-  CRUCIBLE_LOCAL_IMAGE="$LOCAL_IMAGE" CRUCIBLE_SERVICE_USER="ollama" \
+  CRUCIBLE_LOCAL_IMAGE="$LOCAL_IMAGE" CRUCIBLE_SERVICE_USER="$SERVICE_USER" \
   PATH="$STUB:$PATH" \
   bash "$WORK/pull.sh" >"$WORK/out" 2>"$WORK/err"
   RC=$?
@@ -292,6 +307,20 @@ run_script() { # image digest
 # The podman stub logs `podman <sub> ...`; runuser/sleep log their bare name.
 # Pass the exact log prefix (e.g. "podman pull", "runuser").
 stub_calls() { grep -c "^$1 " "$CALLS" 2>/dev/null || true; }
+
+echo "--- 0) the stub itself fails loudly on an unexpected podman call ---"
+# The test of the test that gives every error.log assertion below meaning: a
+# catch-all returning 0 would let a subcommand the script should never call
+# pass as success. runuser/sleep are out of scope here — they are stubbed by
+# name, not by store path, and their argv is asserted per case.
+WORK="$WORK" CALLS="$WORK/meta.log" "$STUB/podman" nonsense >/dev/null 2>&1
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'nonsense' "$WORK/error.log" 2>/dev/null; then
+  ok "unexpected podman call exits non-zero and is recorded in error.log"
+else
+  fail "the podman stub did not fail loudly on an unexpected call (rc=$rc)"
+fi
+rm -f "$WORK/error.log" "$WORK/meta.log"
 
 echo "--- 1) happy path: pull, tag by id, restart, marker completed ---"
 reset
@@ -326,10 +355,18 @@ fi
 expect_eq "tag published" "podman tag $PINNED_ID $LOCAL_IMAGE" "$(grep '^podman tag ' "$CALLS")"
 expect_eq "restart issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
 
-echo "--- 3) regression pin: a config id must NOT satisfy the digest fallback ---"
-# This is halogen's 2026-12-03 {{.Id}} confusion: the local images list holds
-# the config digest, not the pinned manifest digest. If the script ever
-# compares {{.Id}}, the fallback fires here and this case fails.
+echo "--- 3) a config id must NOT satisfy the digest fallback ---"
+# halogen's 2026-12-03 {{.Id}} confusion, in its NEGATIVE half: the local
+# image list holds the config digest, which is a different hash from the
+# pinned manifest digest, so an exact whole-line match against
+# CRUCIBLE_DIGEST must not fire the fallback.
+#
+# This case alone cannot detect a switch to {{.Id}}: the stub pins the exact
+# argv, so a {{.Id}} query is rejected, the fallback does not fire, and the
+# case would still see exit 1. What catches that regression is the pair around
+# it — case 2's positive path (the real manifest digest succeeds) and the
+# stub's exact-argv pin on `--digests --format {{.Digest}}`, which trips
+# error.log the moment another format is asked for.
 reset
 touch "$WORK/pull_fail"
 printf '%s\n' "$PINNED_ID" > "$WORK/digests_out"   # config-id shape, not $DIGEST
@@ -411,11 +448,20 @@ expect_eq "pull attempts" 3 "$(grep -c '^podman pull ' "$CALLS")"
 expect_eq "sleeps between attempts" 2 "$(grep -c '^sleep 15$' "$CALLS")"
 expect_eq "restart issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
 
-echo "--- the rootless drop is exercised, not skipped ---"
+echo "--- the rootless drop targets the declared service user ---"
 if [ "$(stub_calls "runuser")" -ge 1 ]; then
   ok "the script dropped privileges $(stub_calls "runuser") time(s)"
 else
   fail "no runuser call reached the stub"
+fi
+# Not just "a drop happened": the drop must go to the user the unit declares,
+# or rootless podman writes into the wrong storage and the pull succeeds into a
+# store the role units never see.
+if grep -q "^runuser -u $SERVICE_USER -- " "$CALLS"; then
+  ok "every runuser call drops to $SERVICE_USER (the declared service user)"
+else
+  fail "runuser did not drop to $SERVICE_USER"
+  grep '^runuser ' "$CALLS" | sed 's/^/    /'
 fi
 
 echo "--- no metric machinery in the pull script (design note) ---"

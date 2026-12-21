@@ -391,10 +391,19 @@ let
     # is therefore root and drops for podman only. As root the wrapper here is
     # a no-op.
     #
-    # Every binary this script execs is named by store path. Do not add a bare
-    # command: what sits on a unit's PATH is a nixpkgs-internal default, not a
-    # contract, and it moves when nixpkgs does. (`env` comes from coreutils,
-    # NOT util-linux — halogen learned this the hard way.)
+    # Every binary whose absence breaks this unit outright — podman, systemctl,
+    # runuser, env — is named by store path. Do not add another one bare: what
+    # sits on a unit's PATH is a nixpkgs-internal default, not a contract, and
+    # it moves when nixpkgs does. (`env` comes from coreutils, NOT util-linux —
+    # halogen learned this the hard way.)
+    #
+    # The script does also run bare sleep/grep/cat/mkdir, so this unit does
+    # depend on that default PATH (as of this lock it resolves to coreutils,
+    # findutils, gnugrep, gnused, systemd — note the missing util-linux, which
+    # is exactly why runuser above is store-pathed). That dependency is
+    # deliberate and bounded: a nixpkgs reshuffle would cost a retry backoff or
+    # a text comparison, not the podman call that decides which bytes the
+    # server runs.
     podman() {
       ${lib.optionalString (cfg.user != "root")
         ''${pkgs.util-linux}/bin/runuser -u "$CRUCIBLE_SERVICE_USER" -- ${pkgs.coreutils}/bin/env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" ''
