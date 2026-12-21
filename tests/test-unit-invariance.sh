@@ -272,6 +272,59 @@ printf '%s\n' "$GS" | grep -qx 'profileDir=/var/lib/crucible-models/glm5' \
 printf '%s\n' "$GS" | grep -qx 'repo=turboderp/GLM-5.3-Flash-exl3' \
   && ok "glm5 script fetches the glm5 repo" || fail "glm5 script repo wrong"
 
+# --- image indirection (pull.enable=true): the digest lives ONLY in the
+#     pull unit; role units are byte-identical across image values.
+role_section() { printf '%s\n' "$1" | sed -n '/### UNIT crucible$/,/### UNIT crucible-weights/p'; }
+PA="$(render "rev = \"$REV_A\"; pull = true; image = \"$IMG_A\"")"
+PB="$(render "rev = \"$REV_A\"; pull = true; image = \"$IMG_B\"")"
+ra="$(role_section "$PA")"
+rb="$(role_section "$PB")"
+if [ "$ra" = "$rb" ]; then
+  ok "role unit byte-identical across two image digests"
+else
+  fail "role unit text changes with the image digest"
+  diff <(printf '%s\n' "$ra") <(printf '%s\n' "$rb")
+fi
+role_hits="$(printf '%s\n' "$ra" | grep -F 'sha256:' || true)"
+[ -z "$role_hits" ] && ok "no digest in the role unit" || { fail "digest leaked into the role unit"; printf '%s\n' "$role_hits"; }
+printf '%s\n' "$ra" | grep -q -- 'localhost/crucible:pinned' \
+  && ok "role unit runs the constant local tag" || fail "role unit does not run localhost/crucible:pinned"
+printf '%s\n' "$ra" | grep -q -- '-p 127.0.0.1:8790:8790' \
+  && ok "publish preserved with pull on" || fail "publish lost with pull on"
+# Unit-level attributes (after/requires/wants/...) are dumped WITHOUT the CFG
+# prefix — the harness contract, not the plan sample: `CRUCIBLE_after=`, not
+# `CRUCIBLE_CFG_after=`.
+printf '%s\n' "$ra" | grep -q '^CRUCIBLE_after=.*crucible-pull.service' \
+  && ok "role unit ordered after the pull unit" || fail "role unit missing After=crucible-pull"
+if printf '%s\n' "$ra" | grep -q '^CRUCIBLE_requires=.*crucible-pull'; then
+  fail "role unit must NOT Requires= the pull unit (dead registry must not take the server down)"
+else
+  ok "no hard dependency on the pull unit"
+fi
+# Pull unit shape. serviceConfig dumps under CRUCIBLE_PULL_CFG_*, unitConfig
+# under CRUCIBLE_PULL_UNIT_*.
+printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_UNIT_StartLimitBurst=10$' \
+  && ok "pull StartLimitBurst=10 in [Unit]" || fail "pull StartLimitBurst wrong"
+printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_UNIT_StartLimitIntervalSec=600$' \
+  && ok "pull StartLimitIntervalSec=600 in [Unit]" || fail "pull StartLimitIntervalSec wrong"
+printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_CFG_TimeoutStartSec=30min$' \
+  && ok "pull TimeoutStartSec=30min" || fail "pull timeout wrong"
+printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_CFG_RestartSec=60$' \
+  && ok "pull RestartSec=60" || fail "pull RestartSec wrong"
+printf '%s\n' "$PA" | grep -qx 'CRUCIBLE_PULL_CFG_User=root' \
+  && ok "pull unit runs as root (drops for podman, restarts as root)" || fail "pull unit not root"
+
+# --- pull.enable=false: the role units run the image directly ---------------
+NP="$(render "rev = \"$REV_A\"; pull = false")"
+rn="$(role_section "$NP")"
+printf '%s\n' "$rn" | grep -q 'CFG_ExecStart=.*sha256:c746345b' \
+  && ok "pull off: role unit runs the digest-pinned image directly" || fail "pull off: role unit does not run cfg.image"
+if printf '%s\n' "$NP" | grep -q 'CRUCIBLE_PULL_CFG_ExecStart'; then
+  fail "pull off: pull unit must not be emitted"
+else
+  ok "pull off: no pull unit"
+fi
+
 echo
 if [ $status -eq 0 ]; then echo "ALL PASS"; else echo "FAILURES PRESENT"; fi
 exit $status

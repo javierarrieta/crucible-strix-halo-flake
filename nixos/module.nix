@@ -366,6 +366,159 @@ let
     fi
   '';
 
+  # Pull the pinned image, publish it under the constant localhost/crucible
+  # tag the role units run, then move the server onto it — but never let a
+  # dead registry take the server down. If the pull fails and the exact
+  # artifact is already in local storage, those are the same bytes we would
+  # have pulled, so succeed anyway. With a digest-pinned `image` that
+  # equivalence is provable; with a bare tag it is a guess, which is what the
+  # `pull` warning is about.
+  #
+  # The restart is conditional on the tag actually moving — or on the previous
+  # hand-off having failed, which is what the marker is for — and it is
+  # `try-restart`, so a server that is down is never started here.
+  #
+  # No metrics here, unlike the weights sync: the design's Metrics section
+  # specifies only the weights textfile, and this unit's failure is already
+  # visible as `failed` state plus the role units continuing on the
+  # previously published tag. That also drops the TERM trap the metric
+  # freshness needed.
+  pullScript = ''
+    set -u
+
+    # Rootless podman keeps images in the service user's storage, so the pull
+    # and the tag must happen as that user; the restart needs root. This unit
+    # is therefore root and drops for podman only. As root the wrapper here is
+    # a no-op.
+    #
+    # Every binary this script execs is named by store path. Do not add a bare
+    # command: what sits on a unit's PATH is a nixpkgs-internal default, not a
+    # contract, and it moves when nixpkgs does. (`env` comes from coreutils,
+    # NOT util-linux — halogen learned this the hard way.)
+    podman() {
+      ${lib.optionalString (cfg.user != "root")
+        ''${pkgs.util-linux}/bin/runuser -u "$CRUCIBLE_SERVICE_USER" -- ${pkgs.coreutils}/bin/env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" ''
+      }${podmanPkg}/bin/podman "$@"
+    }
+
+    systemctl="${pkgs.systemd}/bin/systemctl"
+    restartUnits=${lib.escapeShellArg (lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames)}
+
+    # Where the "these bytes have been handed to the role units" marker lives.
+    # The unit sets StateDirectory=, so the directory exists and is
+    # root-owned. The override exists so tests/test-pull-script.sh can point
+    # it at a temp dir instead of needing root.
+    stateDir=''${CRUCIBLE_STATE_DIR:-/var/lib/crucible-pull}
+    markerFile="$stateDir/published-image-id"
+
+    attempts=3
+    n=1
+    while [ "$n" -le "$attempts" ]; do
+      if podman pull --quiet "$CRUCIBLE_IMAGE"; then
+        echo "crucible: pulled $CRUCIBLE_IMAGE"
+        n=0
+        break
+      fi
+      echo "crucible: pull attempt $n/$attempts failed for $CRUCIBLE_IMAGE" >&2
+      n=$((n + 1))
+      if [ "$n" -le "$attempts" ]; then sleep 15; fi
+    done
+
+    if [ "$n" -ne 0 ]; then
+      if [ -n "$CRUCIBLE_DIGEST" ]; then
+        # Compare MANIFEST digests. `{{.Id}}` is the image's config digest, a
+        # different hash from the `sha256:` in a pinned reference -- halogen
+        # compared the two once, the fallback never fired, and a registry
+        # outage took the server down instead of being ignored (llm01,
+        # 2026-12-03). tests/test-pull-script.sh pins the distinction.
+        if podman images --digests --format '{{.Digest}}' | grep -qxF "$CRUCIBLE_DIGEST"; then
+          echo "crucible: pull failed, pinned digest already in local storage"
+        else
+          echo "crucible: pull failed and $CRUCIBLE_IMAGE is not available locally" >&2
+          exit 1
+        fi
+      elif podman image exists "$CRUCIBLE_IMAGE"; then
+        echo "crucible: pull failed, tag already in local storage (mutable tag: not necessarily current)" >&2
+      else
+        echo "crucible: pull failed and $CRUCIBLE_IMAGE is not available locally" >&2
+        exit 1
+      fi
+    fi
+
+    # Publish the pinned bytes under the constant tag the role units run. Tag
+    # the image ID rather than the reference so a digest-pinned `image` needs
+    # no special handling here. No `set -e` (a failed pull is handled, not
+    # fatal), so both lookups are checked explicitly: an empty id would
+    # otherwise reach `podman tag` as an empty argument.
+    pinnedId=""
+    if podman image exists "$CRUCIBLE_IMAGE"; then
+      pinnedId="$(podman image inspect --format '{{.Id}}' "$CRUCIBLE_IMAGE")"
+    fi
+    if [ -z "$pinnedId" ]; then
+      echo "crucible: $CRUCIBLE_IMAGE is not in local storage; cannot publish $CRUCIBLE_LOCAL_IMAGE" >&2
+      exit 1
+    fi
+    previousId=""
+    if podman image exists "$CRUCIBLE_LOCAL_IMAGE"; then
+      previousId="$(podman image inspect --format '{{.Id}}' "$CRUCIBLE_LOCAL_IMAGE")"
+    fi
+    if ! podman tag "$pinnedId" "$CRUCIBLE_LOCAL_IMAGE"; then
+      echo "crucible: could not tag $pinnedId as $CRUCIBLE_LOCAL_IMAGE" >&2
+      exit 1
+    fi
+
+    # The marker is what makes a failed hand-off recoverable, and the skip
+    # below must NOT be decided from the tag alone: the tag is published
+    # before the restart, so tag state cannot tell "the role units are already
+    # running these bytes" from "the restart failed and they are still
+    # running the old ones". Three states, and the absent one is deliberate:
+    #   <id>          the hand-off completed for that id; nothing is owed only
+    #                 when it equals the id being published right now
+    #   pending:<id>  this unit died mid-hand-off; the restart is still owed
+    #   (absent)      predates the marker, or the state dir was wiped: treat
+    #                 as completed. Any marker that does not equal the current
+    #                 id — `pending:<id>` or a stale completed id — forces the
+    #                 restart; only an exact match, or no file at all, skips.
+    published=""
+    if [ -r "$markerFile" ]; then
+      published="$(cat "$markerFile")"
+    fi
+
+    if [ "$previousId" = "$pinnedId" ] && { [ "$published" = "$pinnedId" ] || [ -z "$published" ]; }; then
+      echo "crucible: $CRUCIBLE_LOCAL_IMAGE already names $CRUCIBLE_IMAGE and the role units already restarted onto it; server left alone"
+      exit 0
+    fi
+    echo "crucible: $CRUCIBLE_LOCAL_IMAGE -> $CRUCIBLE_IMAGE"
+
+    if [ -n "$restartUnits" ]; then
+      # try-restart: never START a server that is down (on a boot the role
+      # unit is still queued behind this one, and it will run the local tag
+      # itself). --no-block: this unit can be started from inside the switch
+      # transaction, where the role unit may already carry a queued job.
+      # Record the intent BEFORE the restart; a failure to enqueue takes the
+      # non-zero path.
+      mkdir -p "$stateDir"
+      if ! printf 'pending:%s\n' "$pinnedId" > "$markerFile"; then
+        echo "crucible: could not write $markerFile; a failed hand-off will not be retried" >&2
+      fi
+
+      echo "crucible: restarting $restartUnits to load the new image"
+      if ! "$systemctl" try-restart --no-block $restartUnits; then
+        echo "crucible: restart of $restartUnits failed" >&2
+        exit 1
+      fi
+
+      # Only now is the hand-off complete, so only now does the marker stop
+      # saying `pending:`. Unchecked for the same reason as above: the worst
+      # case is one extra restart per subsequent run for as long as the write
+      # keeps failing, not a silently undeployed bump.
+      if ! printf '%s\n' "$pinnedId" > "$markerFile"; then
+        echo "crucible: could not record the completed hand-off in $markerFile; the next run may restart once more" >&2
+      fi
+    fi
+    exit 0
+  '';
+
   roleArgs =
     let
       # Profile defaults merged under host overrides: host keys win.
@@ -831,6 +984,75 @@ in
           Unit = "crucible-weights.service";
         };
       };
+    })
+    # The pull unit. Runs only when the pull is enabled; the role units are
+    # already ordered after it (Task 3), so this fills in the other side of
+    # the soft dependency.
+    (lib.mkIf (cfg.enable && cfg.pull.enable) {
+      systemd.services."crucible-pull" = {
+        description = "Pull the crucible image";
+        wantedBy = [ "multi-user.target" ];
+        # Deliberately NO ordering edge on crucible-weights.service: that unit
+        # can legitimately run for up to 2 days (tens-of-GiB fetch), and
+        # After= would hold the pull — and so, via the role units' After=, the
+        # server — behind the whole transfer. (Same comment, same reasoning,
+        # as halogen's pull unit.)
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          # root, not cfg.user: the script drops to the service user for
+          # podman itself (rootless storage is per-user) and needs root for
+          # the try-restart that moves the server onto the freshly tagged
+          # image.
+          User = "root";
+          # Holds published-image-id, the marker that keeps a failed restart
+          # from being swallowed. Deliberately NOT cfg.podmanHome: that is the
+          # service user's $HOME; this dir is root-owned systemd state.
+          # (podmanHome defaults to /var/lib/crucible; StateDirectory=crucible
+          # would collide with it.) StateDirectory renders under /var/lib.
+          StateDirectory = "crucible-pull";
+          # unitEnvironment carries the service user's HOME/XDG_RUNTIME_DIR,
+          # and CRUCIBLE_SERVICE_USER names them, so the drop to that user is
+          # visible in the unit rather than buried in the script body.
+          Environment = unitEnvironment ++ [
+            "CRUCIBLE_IMAGE=${cfg.image}"
+            "CRUCIBLE_DIGEST=${imageParts.digest}"
+            "CRUCIBLE_LOCAL_IMAGE=${localImage}"
+            "CRUCIBLE_SERVICE_USER=${cfg.user}"
+            "CRUCIBLE_STATE_DIR=/var/lib/crucible-pull"
+          ];
+          ExecStart = pkgs.writeShellScript "crucible-pull" pullScript;
+          # The image is the engine only (no weights); generous but bounded
+          # well below the weight-fetch timeout on the sync unit.
+          TimeoutStartSec = "30min";
+          # A failed oneshot IS restarted by Restart=on-failure: a pull killed
+          # by TimeoutStartSec still retries on a bounded schedule and then
+          # settles `failed`.
+          Restart = "on-failure";
+          RestartSec = "60";
+        };
+        # Bound the retry storm: a persistently unreachable registry or a
+        # digest that never resolves would otherwise restart every 60 s
+        # forever.
+        unitConfig = {
+          StartLimitBurst = 10;
+          StartLimitIntervalSec = 600;
+        };
+      };
+    })
+    (lib.mkIf (cfg.enable && cfg.pull.enable && imageParts.digest == "") {
+      warnings = [
+        ''
+          services.crucible.pull is enabled but services.crucible.image
+          (${cfg.image}) is not digest-pinned. The pull unit fetches a mutable
+          tag, so the container that starts is whatever the registry served at
+          that moment — not necessarily the release that was reviewed — and the
+          "already in local storage" fallback is a guess rather than a proof.
+          Pin it as `name:tag@sha256:<digest>` (scripts/bump-crucible.sh writes
+          this form) or disable the pull.''
+      ];
     })
     # Rootless mode support: linger keeps /run/user/<uid> alive for podman,
     # subuid/subgid ranges are REQUIRED by rootless podman (auto-allocation
