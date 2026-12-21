@@ -11,8 +11,10 @@ It mirrors `halogen-flash-flake`'s deployment pattern (same author, same host
 family, same shape) so both serving stacks are managed the same way. The flake
 **ships no weights and builds nothing from source**: the runtime is the
 digest-pinned GHCR image, and the model weights are fetched host-side. The
-`nixpkgs` input exists only to pin the module's evaluation — nothing in this
-flake is built from it.
+`nixpkgs` input exists only to pin the module's evaluation — nothing this
+flake ships is built from it. The exception is the test tooling: the suites
+resolve `<nixpkgs>` from this locked input and build derivations with it
+(see [Testing](#10-testing)).
 
 ## 2. Quick start
 
@@ -63,7 +65,7 @@ device-group access for `/dev/kfd` and `/dev/dri`.
 | `podmanHome` | str, `/var/lib/crucible` | `$HOME` for the units in rootless mode: image layers and stray state. Unused for root runs. Put it on a big volume. |
 | `image` | str, digest-pinned GHCR reference | Full `name:tag@sha256:...`. The pull unit fetches it and publishes it under a constant local tag (`localhost/crucible:pinned`) that the role units run, so the digest is confined to the pull unit — a digest in the role unit's `ExecStart` puts the download inside the outage. With `pull.enable = false`, the role units run `image` directly. A bare tag is allowed but warned against (mutable; the offline fallback then only means "a tag exists locally"). |
 | `pull.enable` | bool, true | A oneshot unit pulls the pinned image before start, with retries and an "already in local storage" fallback keyed on the **manifest** digest (never the config id). The role units are ordered after it (`After=`/`Wants=`, never `Requires=`): a dead registry must not take a running server down. |
-| `modelsBaseDir` | str, required | Base directory; the mounted path is `<modelsBaseDir>/<modelProfile>/current` when `download.toVersionedDir`, else `<modelsBaseDir>/<modelProfile>`. |
+| `modelsBaseDir` | str, required | Base directory; the mounted path is `<modelsBaseDir>/<modelProfile>/current` when `download.enable` **and** `download.toVersionedDir` are both true, else `<modelsBaseDir>/<modelProfile>`. |
 | `modelProfile` | str, `""` | Selects one built-in (or host-defined) profile. Unknown **or unset** name = eval error listing the available ones. |
 | `profiles` | attrsOf profile, the built-in catalog | The 13 built-ins from `nixos/profiles.json`, as an option default. **Assigning this option from a host replaces the whole catalog** — see [Built-in profiles](#4-built-in-profiles). Fields per entry: `label`, `repo`, `revision`, `exclude`, `environment`, `serveArgs`. |
 | `port` | int, 8790 | Host port for the OpenAI-compatible endpoint (upstream default; deliberately not halogen's 8731). |
@@ -72,7 +74,7 @@ device-group access for `/dev/kfd` and `/dev/dri`.
 | `download.enable` | bool, true | Host-side `hf download` of the pinned revision into the versioned layout. |
 | `download.repo` | null or str, `null` | Override the active profile's repo. |
 | `download.revision` | null or str, `null` | Override the active profile's pinned revision. Must be non-empty when set (eval error otherwise): pinned revisions are the point, and upstream's floating-`main` catalog entries are pinned to captured commit shas. |
-| `download.toVersionedDir` | bool, true | Versioned layout with a `current` symlink. `false` = mount the profile dir directly; the role unit's `ExecStartPre` fetches it (blocking, halogen's unversioned pattern) and the intent file and path unit are not emitted. |
+| `download.toVersionedDir` | bool, true | Versioned layout with a `current` symlink, and only when `download.enable` is also true — the module owns the layout only when it is the one fetching. `false` = mount the bare profile dir directly, with no `current` symlink and no intent file or path unit; the role unit's `ExecStartPre` is then a blocking `hf download` fetch (halogen's unversioned pattern). With `download.enable = false` the same bare profile dir is mounted, `ExecStartPre` is only a `test -d` guard, and nothing is fetched. |
 | `download.exclude` | [str], `[ ]` | `hf download --exclude` globs (e.g. skipping unused pack variants). This is the only exclusion source the fetch honours — see [Built-in profiles](#4-built-in-profiles). |
 | `download.versionsToKeep` | int, 2 | Total revision trees kept: the live tree plus at most `versionsToKeep - 1` rollback trees; the tree being staged is additionally protected during a fetch. `1` is legal and means "no rollback tree" — which removes instant rollback. |
 | `environment` | attrsOf str, `{ }` | Extra `CRUCIBLE_*` env for the container, merged over the profile's defaults. Host keys win. |
@@ -111,10 +113,13 @@ branch/tag refs upstream itself uses.
 
 Per-profile `environment` and `serveArgs` defaults follow upstream's measured
 lines and are **family-aware, not global**: the PLE/on-disk-n-gram flags go
-only where the pack carries an on-disk table, the flash-next draft and
-reservation numbers go into the flash-next profiles only, and the module never
-invents tuning. Where upstream documents no serve line for a pack, that
-profile ships an empty `serveArgs` rather than a guess.
+only where the pack carries an on-disk table, the flash-next draft/env flags
+go into all three flash-next profiles, and the reservation numbers
+(`--conversation-cache-mib 9700 --host-reserve-mib 11264`) go into
+`flash-next` alone — `flash-next-96g` and `flash-next-4.18` ship empty
+`serveArgs` — and the module never invents tuning. Where upstream documents
+no serve line for a pack, that profile ships an empty `serveArgs` rather
+than a guess.
 
 ### Adding or overriding a profile
 
@@ -343,7 +348,7 @@ pull-script test is stub-driven, the same discipline halogen's suite uses.
 |---|---|
 | `tests/test-eval-errors.sh` | The eval-time assertions, positively and negatively: unknown and unset `modelProfile` (with the available-profiles listing), non-loopback bind without `apiKeyFile`, rootless user without a declared uid, empty `download.revision`, `versionsToKeep = 0`, plus the positive controls and the halogen mutual exclusion. |
 | `tests/test-unit-invariance.sh` | The generated unit text: the crash-safe stop path (`ExecStop` `-`-prefixed with the `-t 130` drain, `ExecStopPost` backstop, `TimeoutStopSec` above the drain), `--replace`, the container contract, no `--network=host`, the loopback publish, rootless `HOME`/`XDG_RUNTIME_DIR`/`User=`, byte-invariance of every unit across revision bumps, the intent file's two lines and the path unit's wiring, the sync unit's root/`[Unit]` `StartLimit*`/no-`RemainAfterExit` shape, the retention numbers baked into the script, the unversioned render's blocking `ExecStartPre` fetch, the profile switch legitimately rewriting the weights unit, and the digest confined to the pull unit. |
-| `tests/test-pull-script.sh` | Executes the real rendered pull script against stub `podman`/`systemctl`/`runuser`: the happy path, the manifest-digest offline fallback succeeding on a manifest match and **refusing** a config id, the bare-tag fallback warning, the hand-off marker's three states, in-script retries, and the privilege drop targeting the declared service user. Every absolute store path it stubs is first proved to exist and be executable. |
+| `tests/test-pull-script.sh` | Executes the real rendered pull script against stub `podman`/`systemctl`/`runuser`: the happy path, the manifest-digest offline fallback succeeding on a manifest match and **refusing** a config id, the bare-tag fallback warning, two of the hand-off marker's three states (completed and pending; the absent-marker branch is not separately pinned), in-script retries, and the privilege drop targeting the declared service user. Every absolute store path it stubs is first proved to exist and be executable. |
 | `tests/unit-invariance.nix` | The render harness: evaluates the module for a configuration and dumps every generated unit as `KEY=value` text for the shell suites to grep. Not a suite itself. |
 
 ## 11. License boundary
