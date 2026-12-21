@@ -151,6 +151,215 @@ let
     else
       "${pkgs.coreutils}/bin/test -d '${toString profileDir}'";
 
+  # Fetch the pinned revision, prune what it displaced, then move the server
+  # onto it. Runs as root regardless of `user`: it restarts the role units via
+  # systemctl try-restart, which a non-root user cannot do.
+  #
+  # Its generated text must be byte-identical across revision bumps within a
+  # profile: the revision is run-time state read from the intent file, so only
+  # a profile switch or a retention change may rewrite it. switch-to-
+  # configuration restarts any unit whose text changed, and this unit owns the
+  # server's weights, so a bump that rewrote it would stop the fetch unit and
+  # hold the server behind it. tests/test-unit-invariance.sh pins all three.
+  weightsSyncScript = pkgs.writeShellScript "crucible-weights-sync" ''
+    set -eu
+    profileDir=${profileDir}
+    versionsDir=${versionsDir}
+    currentLink=${currentLink}
+    expectedProfile=${lib.escapeShellArg cfg.modelProfile}
+    repo=${lib.escapeShellArg effectiveRepo}
+    intentFile=/etc/crucible/target-revision
+    hf=${pkgs.python3Packages.huggingface-hub}/bin/hf
+    systemctl=${pkgs.systemd}/bin/systemctl
+    restartUnits=${lib.escapeShellArg (lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames)}
+    versionsToKeep=${toString cfg.download.versionsToKeep}
+    excludeArgs=( ${lib.escapeShellArgs cfg.download.exclude} )
+    excludeFlags=()
+    for _p in "''${excludeArgs[@]}"; do excludeFlags+=( --exclude "$_p" ); done
+    exclusionsStr=${lib.escapeShellArg (lib.concatStringsSep "|" cfg.download.exclude)}
+
+    mkdir -p "$versionsDir"
+
+    textfileDir=${lib.escapeShellArg cfg.metricsTextfileDir}
+    write_metric() {
+      # Empty dir means metrics disabled on this host.
+      [ -n "$textfileDir" ] || return 0
+      mkdir -p "$textfileDir"
+      {
+        printf 'crucible_weights_desired_revision_info{revision="%s"} 1\n' "''${revision:-unknown}"
+        printf 'crucible_weights_current_revision_info{revision="%s"} 1\n' "''${active:-none}"
+        printf 'crucible_weights_state{state="%s"} 1\n' "$1"
+      } > "$textfileDir/crucible-weights.prom.tmp.$$"
+      mv "$textfileDir/crucible-weights.prom.tmp.$$" "$textfileDir/crucible-weights.prom"
+    }
+
+    # Installed before anything can fail, so a failure that happens before the
+    # intent file is even readable still publishes `failed` instead of leaving
+    # a previous run's `complete` on the wire while the unit churns. The
+    # success paths clear the trap so they are not overwritten on the way out.
+    trap 'write_metric failed' EXIT
+
+    # The intent is two lines: profile name, then revision. The revision is
+    # run-time state, not build-time text (see the comment above).
+    if [ ! -r "$intentFile" ]; then
+      echo "crucible-weights: $intentFile not readable; nothing to do" >&2
+      exit 1
+    fi
+    intentProfile="$(sed -n '1p' "$intentFile" | tr -d '[:space:]')"
+    revision="$(sed -n '2p' "$intentFile" | tr -d '[:space:]')"
+
+    # Profile-mismatch guard. A stale unit definition triggered against a
+    # different profile's intent would sync the wrong repo into the wrong
+    # layout; the reloaded unit is the one that handles the new intent. The
+    # refusal exits non-zero so it stays visible, and the StartLimit bound
+    # keeps it from churning.
+    if [ "$intentProfile" != "$expectedProfile" ]; then
+      echo "crucible-weights: intent names profile '$intentProfile' but this unit is built for '$expectedProfile'; refusing to defer to the reloaded unit" >&2
+      exit 1
+    fi
+    if [ -z "$revision" ]; then
+      echo "crucible-weights: $intentFile has an empty revision; refusing to guess" >&2
+      exit 1
+    fi
+    targetDir="$versionsDir/$revision"
+
+    # The symlink is the single source of truth for what is live: the running
+    # container has whatever it pointed at bind-mounted, and the bind pins the
+    # inode it was created from, so flipping the link never disturbs the
+    # running server.
+    active=""
+    if [ -L "$currentLink" ]; then
+      active="$(basename "$(readlink "$currentLink")")"
+    fi
+
+    if [ "$active" = "$revision" ] && [ -d "$targetDir" ]; then
+      echo "crucible-weights: revision $revision already active, nothing to do"
+      trap - EXIT
+      write_metric complete
+      exit 0
+    fi
+
+    # Retention prune. Deletes unprotected version dirs — everything except the
+    # protected names passed as arguments — oldest first, until at most `keep`
+    # older trees remain. Protection is the symlink target only; there is no
+    # container inspection here, because the bind mount pins the inode.
+    prune() { # keep, then protected dir names
+      local keep="$1"; shift
+      local victims=() d base p
+      for d in "$versionsDir"/*; do
+        [ -d "$d" ] || continue
+        base="''${d##*/}"
+        local skip=0
+        for p in "$@"; do
+          [ "$base" = "$p" ] && skip=1
+        done
+        [ "$skip" -eq 1 ] && continue
+        victims+=("$d")
+      done
+      [ "''${#victims[@]}" -gt "$keep" ] || return 0
+      # `ls -1dt` lists newest first; delete everything past the newest `keep`.
+      local n i=0
+      while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        i=$((i + 1))
+        [ "$i" -gt "$keep" ] || continue
+        echo "crucible-weights: pruning superseded version $n"
+        rm -rf -- "$n"
+      done < <(ls -1dt "''${victims[@]}")
+    }
+
+    # Free the space BEFORE the fetch: mid-transfer usage is then bounded at the
+    # current retention setting plus the staged tree, whatever a higher previous
+    # setting left behind.
+    prune $((versionsToKeep - 1)) "$active" "$revision"
+
+    markerFile="$targetDir/.crucible-weights-complete"
+    expectedMarker="rev=$revision|excl=$exclusionsStr"
+    if [ -d "$targetDir" ]; then
+      if [ -f "$markerFile" ]; then
+        read -r firstLine < "$markerFile"
+        if [ "$firstLine" = "$expectedMarker" ]; then
+          echo "crucible-weights: $targetDir complete (rev=$revision, excl=$exclusionsStr), nothing to do"
+          trap - EXIT
+          write_metric complete
+          exit 0
+        else
+          echo "crucible-weights: $targetDir exists but exclusions/revision changed; will fetch (resumes from existing files)"
+        fi
+      else
+        # Interrupted or pre-marker tree: adopt it rather than re-fetch a
+        # complete tree. hf download re-verifies; only previously-absent
+        # exclusions can change without deleting anything.
+        echo "crucible-weights: $targetDir present without marker; adopting as complete (rev=$revision)"
+        echo "$expectedMarker" > "$markerFile"
+        trap - EXIT
+        write_metric complete
+        exit 0
+      fi
+    fi
+
+    write_metric pending
+    echo "crucible-weights: fetching $repo @ $revision into $targetDir"
+    # Idempotent, resumable: interrupted downloads resume from existing files.
+    "$hf" download "$repo" --revision "$revision" --local-dir "$targetDir" "''${excludeFlags[@]}"
+
+    # The completion marker is written immediately after the fetch succeeds,
+    # before the symlink flip: a failed or superseded fetch never writes it, so
+    # the next run sees the partial and resumes rather than trusting an
+    # incomplete tree.
+    echo "$expectedMarker" > "$markerFile"
+
+    # Atomic swap. `ln -sf` onto an existing symlink-to-a-directory follows the
+    # link and creates the new one INSIDE it; rename(2) over the link replaces
+    # the link itself, so stage under a temp name and move.
+    tmpLink="$currentLink.new.$$"
+    ln -s "$targetDir" "$tmpLink"
+    mv -T "$tmpLink" "$currentLink"
+    echo "crucible-weights: $currentLink -> $targetDir"
+
+    # Prune AGAIN after the flip, so retention is enforced even for
+    # versionsToKeep=1: a pre-fetch prune can never remove the tree that is
+    # still live, and after the flip the staged tree IS the live one.
+    prune $((versionsToKeep - 1)) "$revision"
+
+    trap - EXIT
+
+    # The new tree is on disk and linked; now it is safe to move the server onto
+    # it. try-restart so a host that has the unit masked does not fail the sync.
+    if [ -n "$restartUnits" ]; then
+      echo "crucible-weights: restarting $restartUnits to load $revision"
+      # try-restart exits 0 even for a unit that fails to come back, so the
+      # outcome is checked rather than publishing `complete` over a dead server.
+      if ! "$systemctl" try-restart $restartUnits; then
+        echo "crucible-weights: restart of $restartUnits failed" >&2
+        write_metric failed
+        exit 1
+      fi
+      for _u in $restartUnits; do
+        if ! "$systemctl" is-active --quiet "$_u"; then
+          echo "crucible-weights: $_u is not active after the restart" >&2
+          write_metric failed
+          exit 1
+        fi
+      done
+    fi
+    write_metric complete
+
+    # A bump that landed while this fetch was running is not silently dropped.
+    # The path unit activates this service with StartUnit, a no-op while it is
+    # already activating, so without this the newer intent would not be picked
+    # up until the next change or a reboot. Exiting non-zero lets the restart
+    # policy run the reconciler against the new intent. The metric says
+    # `pending`: the newest desired revision is not synced yet.
+    _nowProfile="$(sed -n '1p' "$intentFile" | tr -d '[:space:]')"
+    _nowRevision="$(sed -n '2p' "$intentFile" | tr -d '[:space:]')"
+    if [ "$_nowProfile" != "$expectedProfile" ] || [ "$_nowRevision" != "$revision" ]; then
+      echo "crucible-weights: intent moved to $_nowProfile@$_nowRevision mid-run; requeueing" >&2
+      write_metric pending
+      exit 1
+    fi
+  '';
+
   roleArgs =
     let
       # Profile defaults merged under host overrides: host keys win.
@@ -558,6 +767,64 @@ in
     })
     (lib.mkIf cfg.enable {
       systemd.services."crucible" = mkRoleUnit "crucible";
+    })
+    # The weights sync unit and its trigger. Both exist only under the versioned
+    # layout; unversioned mode fetches in ExecStartPre instead, so there is
+    # nothing to trigger and no intent to declare.
+    (lib.mkIf (cfg.enable && versionedActive) {
+      # The declared intent: profile name, then revision. Written on every
+      # activation; its bytes change only when the profile or the pinned
+      # revision changes, so a no-change deploy fires nothing. environment.etc
+      # (not tmpfiles) because it renames into place atomically and always
+      # exists after activation, which is what PathChanged needs.
+      environment.etc."crucible/target-revision".text =
+        "${cfg.modelProfile}\n${targetRevision}\n";
+    })
+    (lib.mkIf (cfg.enable && versionedActive) {
+      systemd.services."crucible-weights" = {
+        # Constant on purpose. switch-to-configuration restarts units whose
+        # generated text changed, so naming the revision here would stop the
+        # fetch unit on every bump and hold the server behind it. The revision
+        # is read from the intent file at run time instead.
+        description = "Sync crucible weights to the declared revision";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          # RemainAfterExit deliberately NOT set: a PathUnit activates this
+          # unit with StartUnit, and starting an already-active RemainAfterExit
+          # oneshot is a no-op — the second bump would silently do nothing.
+          # Root, not cfg.user: the unit restarts the server units after
+          # flipping the symlink, which a non-root user cannot do.
+          User = "root";
+          # Same hub cache location the role units use, under the PROFILE dir
+          # so pruning a version never throws away resumable metadata.
+          Environment = [ "HF_HOME=${profileDir}/.cache" ];
+          ExecStart = weightsSyncScript;
+          # A revision bump is a fresh tens-of-GiB transfer.
+          TimeoutStartSec = "2d";
+          Restart = "on-failure";
+          RestartSec = "60";
+        };
+        # StartLimit* is a [Unit] directive, not a [Service] one. NixOS renders
+        # serviceConfig into [Service], where systemd ignores unknown keys with
+        # a warning, so declaring them there silently loses the bound.
+        unitConfig = {
+          StartLimitBurst = 5;
+          StartLimitIntervalSec = 3600;
+        };
+      };
+
+      # The trigger. The deploy only rewrites the intent file; this notices.
+      systemd.paths."crucible-weights" = {
+        description = "Watch the declared crucible weights intent";
+        wantedBy = [ "multi-user.target" ];
+        pathConfig = {
+          PathChanged = "/etc/crucible/target-revision";
+          Unit = "crucible-weights.service";
+        };
+      };
     })
     # Rootless mode support: linger keeps /run/user/<uid> alive for podman,
     # subuid/subgid ranges are REQUIRED by rootless podman (auto-allocation

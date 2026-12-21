@@ -90,6 +90,162 @@ printf '%s\n' "$RL" | grep -q 'XDG_RUNTIME_DIR=/run/user/27002' \
 printf '%s\n' "$RL" | grep -q 'CFG_User=ollama' \
   && ok "rootless: User= is the declared user" || fail "User= wrong"
 
+# --- weights lifecycle: versioned layout (default) --------------------------
+# The harness dumps the intent file after the `### ETC` marker, and the intent
+# is TWO lines (profile, revision): the revision lands on its own unprefixed
+# line, so filtering `^ETC_TARGET=` would leave it standing and every
+# "the revision must not appear in unit text" check would fail on the intent
+# file itself. Split the render at the marker instead: everything above it is
+# unit text, everything below it is the intent.
+units_of()  { printf '%s\n' "$1" | sed -n '1,/^### ETC$/p' | sed '$d'; }
+intent_of() { printf '%s\n' "$1" | sed -n '/^### ETC$/,$p' | sed '1d'; }
+weights_section() { printf '%s\n' "$1" | sed -n '/### UNIT crucible-weights/,/### UNIT crucible-pull/p'; }
+
+# 1. Unit text identical across revisions; the revision lives ONLY in the
+#    intent file. This is what makes a bump a non-event for the server.
+A="$(render "rev = \"$REV_A\"")"
+B="$(render "rev = \"$REV_B\"")"
+AU="$(units_of "$A")"; BU="$(units_of "$B")"
+AI="$(intent_of "$A")"; BI="$(intent_of "$B")"
+if [ "$AU" = "$BU" ]; then
+  ok "all unit text identical across revisions"
+else
+  fail "some unit text changes with the revision"
+  diff <(printf '%s\n' "$AU") <(printf '%s\n' "$BU")
+fi
+hits="$(printf '%s\n' "$AU" | grep -F "$REV_A" || true)"
+hits2="$(printf '%s\n' "$BU" | grep -F "$REV_B" || true)"
+if [ -z "$hits" ] && [ -z "$hits2" ]; then
+  ok "revision string appears nowhere but the intent file"
+else
+  fail "revision string leaked into unit text"; printf '%s\n' "$hits$hits2"
+fi
+
+# 2. The intent file is the trigger: two lines, profile first, and it changes
+#    on a bump.
+if [ -n "$AI" ] && [ "$AI" != "$BI" ]; then
+  ok "intent content changes with the revision"
+else
+  fail "intent content does not change with the revision"
+fi
+intent_line1="$(printf '%s\n' "$AI" | sed -n 's/^ETC_TARGET=//p')"
+[ "$intent_line1" = "flash-next" ] \
+  && ok "intent line 1 is the profile name" || fail "intent line 1 is not the profile: $intent_line1"
+intent_line2="$(printf '%s\n' "$AI" | sed -n '2p')"
+[ "$intent_line2" = "$REV_A" ] \
+  && ok "intent line 2 is the pinned revision" || fail "intent line 2 is not the revision: $intent_line2"
+
+# 3. Path unit wiring.
+printf '%s\n' "$A" | grep -qx 'PATH_CFG_PathChanged=/etc/crucible/target-revision' \
+  && ok "path unit watches the intent file" || fail "path unit not wired"
+printf '%s\n' "$A" | grep -qx 'PATH_CFG_Unit=crucible-weights.service' \
+  && ok "path unit activates the sync unit" || fail "path unit target wrong"
+
+# 4. Sync unit: root (it restarts the role units), bounded retries declared
+#    in [Unit] (systemd ignores StartLimit* in [Service]), 2d timeout, and no
+#    RemainAfterExit (a PathUnit StartUnit on an active RemainAfterExit
+#    oneshot is a no-op — the second bump would silently do nothing).
+printf '%s\n' "$A" | grep -qx 'CRUCIBLE_WEIGHTS_CFG_User=root' \
+  && ok "sync unit runs as root" || fail "sync unit is not root"
+printf '%s\n' "$A" | grep -qx 'CRUCIBLE_WEIGHTS_UNIT_StartLimitBurst=5' \
+  && ok "StartLimitBurst in [Unit]" || fail "StartLimitBurst missing/wrong section"
+printf '%s\n' "$A" | grep -qx 'CRUCIBLE_WEIGHTS_UNIT_StartLimitIntervalSec=3600' \
+  && ok "StartLimitIntervalSec in [Unit]" || fail "StartLimitIntervalSec missing/wrong section"
+printf '%s\n' "$A" | grep -qx 'CRUCIBLE_WEIGHTS_CFG_TimeoutStartSec=2d' \
+  && ok "sync TimeoutStartSec=2d" || fail "sync timeout wrong"
+if printf '%s\n' "$A" | grep -q '^CRUCIBLE_WEIGHTS_CFG_RemainAfterExit='; then
+  fail "sync unit must NOT set RemainAfterExit (repeat bumps would no-op)"
+else
+  ok "no RemainAfterExit on the sync unit"
+fi
+printf '%s\n' "$A" | grep -q 'CRUCIBLE_WEIGHTS_CFG_ExecStart=.*crucible-weights' \
+  && ok "sync ExecStart is the rendered script" || fail "sync ExecStart missing"
+
+# 5. The script text carries the profile guard and the retention policy.
+# The ExecStart is a writeShellScript store path, so nothing in a render-only
+# dump can reach the body: build it and read the real script (the same
+# build-and-read pattern tests/test-pull-script.sh uses). `nix-instantiate
+# --eval` cannot do it — it does not register the derivation, so the output
+# path is not realisable — and handing the rendered path to a runCommand does
+# not work either, because a store path pasted into a Nix string is plain
+# text with no input context. So evaluate the module here and build the very
+# attribute the unit runs; the pin below ties that attribute back to the path
+# the render dumped, so the two cannot drift apart.
+weights_script_path() { # extra services.crucible attrs -> built script path
+  nix-build --no-out-link --expr "
+    let
+      ev = import <nixpkgs/nixos/lib/eval-config.nix> {
+        system = \"x86_64-linux\";
+        modules = [ $REPO/nixos/module.nix {
+          services.crucible = {
+            enable = true;
+            modelsBaseDir = \"/var/lib/crucible-models\";
+            modelProfile = \"flash-next\";
+            $1
+          };
+        } ];
+      };
+    in ev.config.systemd.services.\"crucible-weights\".serviceConfig.ExecStart
+  " 2>/dev/null
+}
+WEIGHTS_BIN="$(printf '%s\n' "$A" | sed -n 's/^CRUCIBLE_WEIGHTS_CFG_ExecStart=//p')"
+BIN="$(weights_script_path "")"
+if [ -n "$BIN" ] && [ "$BIN" = "$WEIGHTS_BIN" ]; then
+  ok "the script read below is the one the unit runs"
+else
+  fail "could not build the sync script the render named ($WEIGHTS_BIN)"
+fi
+SCRIPT="$(cat "$BIN" 2>/dev/null)"
+for needle in 'expectedProfile' 'refusing' 'versionsToKeep' 'crucible_weights_state' 'try-restart'; do
+  printf '%s\n' "$SCRIPT" | grep -q -- "$needle" \
+    && ok "sync script mentions $needle" || fail "sync script missing $needle"
+done
+
+# 6. versionsToKeep is baked into the script text and changes with the option
+#    (a retention change legitimately rewrites the unit).
+K1="$(render "rev = \"$REV_A\"; versionsToKeep = 1")"
+kb="$(printf '%s\n' "$K1" | sed -n 's/^CRUCIBLE_WEIGHTS_CFG_ExecStart=//p')"
+if [ -n "$WEIGHTS_BIN" ] && [ -n "$kb" ] && [ "$WEIGHTS_BIN" != "$kb" ]; then
+  ok "versionsToKeep change rewrites the sync unit (expected)"
+else
+  fail "versionsToKeep=1 did not change the sync unit text"
+fi
+S1="$(cat "$(weights_script_path "download.versionsToKeep = 1;")" 2>/dev/null)"
+# Anchored on the whole line: the script's own prose mentions versionsToKeep=1,
+# so an unanchored needle would match the comment instead of the assignment.
+printf '%s\n' "$SCRIPT" | grep -qx 'versionsToKeep=2' && ok "default script bakes versionsToKeep=2" || fail "default script does not bake versionsToKeep=2"
+printf '%s\n' "$S1" | grep -qx 'versionsToKeep=1' && ok "versionsToKeep=1 baked into the script" || fail "versionsToKeep=1 missing"
+
+# 7. Unversioned mode: no intent file, no path unit, no sync unit; the role
+#    unit's ExecStartPre does the blocking fetch instead.
+U="$(render "rev = \"$REV_A\"; toVersioned = false")"
+if printf '%s\n' "$U" | grep -q 'PATH_CFG_PathChanged'; then
+  fail "unversioned mode must not emit the path unit"
+else
+  ok "unversioned: no path unit"
+fi
+if printf '%s\n' "$U" | grep -q 'CRUCIBLE_WEIGHTS_CFG_ExecStart='; then
+  fail "unversioned mode must not emit the sync unit"
+else
+  ok "unversioned: no sync unit"
+fi
+printf '%s\n' "$U" | grep -qx 'ETC_TARGET=<none>' \
+  && ok "unversioned: no intent file" || fail "unversioned still writes the intent file"
+printf '%s\n' "$U" | grep -q 'CRUCIBLE_CFG_ExecStartPre=.*hf download .*--revision' \
+  && ok "unversioned: ExecStartPre fetches the pinned revision" || fail "unversioned ExecStartPre wrong"
+printf '%s\n' "$U" | grep -q -- "-v /var/lib/crucible-models/flash-next:/models:ro" \
+  && ok "unversioned: mounts the profile dir directly" || fail "unversioned mount source wrong"
+
+# 8. Profile switch legitimately rewrites the sync unit (different repo/dir).
+P="$(render "rev = \"$REV_A\"; profile = \"glm5\"")"
+pa="$(weights_section "$A")"
+pb="$(weights_section "$P")"
+if [ "$pa" != "$pb" ]; then
+  ok "profile switch rewrites the weights unit (expected)"
+else
+  fail "profile switch did not change the weights unit — the profile is not reaching the script"
+fi
+
 echo
 if [ $status -eq 0 ]; then echo "ALL PASS"; else echo "FAILURES PRESENT"; fi
 exit $status
