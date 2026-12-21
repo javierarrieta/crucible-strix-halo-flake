@@ -119,7 +119,7 @@
     "serveArgs": []
   },
   "deepseek": {
-    "label": "DeepSeek-V4.1-Flash 1214 EXL3 1.60, ~328 GB + 189 GiB NVMe",
+    "label": "DeepSeek-V4.1-Flash 1214 EXL3 1.60, ~321 GB total (189 GiB NVMe engram)",
     "repo": "tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw",
     "revision": "4c50e518102133f3b071141087be2ba2f303ed09",
     "exclude": [],
@@ -127,7 +127,7 @@
     "serveArgs": []
   },
   "deepseek-1017": {
-    "label": "DeepSeek-V4.1-Flash 1017 EXL3 1.68, ~333 GB + 189 GiB NVMe",
+    "label": "DeepSeek-V4.1-Flash 1017 EXL3 1.68, ~327 GB total (189 GiB NVMe ngram)",
     "repo": "turboderp/DeepSeek-V4.1-Flash-1017-exl3",
     "revision": "1.68bpw",
     "exclude": [],

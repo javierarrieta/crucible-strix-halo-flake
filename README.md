@@ -103,8 +103,8 @@ read. Revisions are as shipped in this repo:
 | `inkling2-5.10` | `turboderp/Inkling-2-Mini-exl3@sc_5.10bpw` | ~20 GB | Apache-2.0 |
 | `glm5` | `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` | ~109 GB | MIT |
 | `glm5-91g` | `tekosML/GLM-5.3-Flash-EXL3-91GB@fccd22498300804272b6eb7df8e3d4b0b4d4ee67` † | ~98 GB | MIT |
-| `deepseek` | `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw@4c50e518102133f3b071141087be2ba2f303ed09` † | ~328 GB + 189 GiB NVMe | MIT |
-| `deepseek-1017` | `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68bpw` | ~333 GB + 189 GiB NVMe | MIT |
+| `deepseek` | `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw@4c50e518102133f3b071141087be2ba2f303ed09` † | ~321 GB total (189 GiB NVMe engram) | MIT |
+| `deepseek-1017` | `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68bpw` | ~327 GB total (189 GiB NVMe ngram) | MIT |
 
 † Upstream's catalog floats these entries on `main`. This repo pins each to
 the full commit sha captured at implementation time (Hugging Face API), and
@@ -209,7 +209,7 @@ skipped.
   `current` back at — a health gate's rollback-then-redeploy path needs that
   old tree. Use 2 or 3 if you want a way back.
 - 3+ is cheap insurance at the cost of the selected profile's version trees —
-  the catalog spans ~16 GB (inkling2) to ~333 GB (deepseek-1017).
+  the catalog spans ~16 GB (inkling2) to ~327 GB (deepseek-1017).
 
 ### Metrics
 
@@ -277,9 +277,10 @@ assert, not the port difference, that makes the double-enable fail.
 ## 8. DeepSeek: a larger host commitment
 
 Both `deepseek` and `deepseek-1017` need roughly **189 GiB of NVMe for the
-streamed engram table** on top of **~330 GB of weight storage** (~328 GB for
-the 1214 pack, ~333 GB for the 1017 pack). The engine keeps the engram/n-gram
-table on disk and streams it from NVMe rather than holding it GPU-resident
+streamed engram table** on top of **~118 GB (1214 pack) / ~124 GB (1017 pack)
+of model weights** — about **321 GB / 327 GB of disk per profile** in total.
+The engine keeps the engram/n-gram table on disk and streams it from NVMe
+rather than holding it GPU-resident
 (`CRUCIBLE_PLE_HOST=1` in both profiles); a table that size cannot live in VRAM
 or in page cache. Plan the volume for the table *and* the weights *and* the
 retention copies from `download.versionsToKeep` before selecting either

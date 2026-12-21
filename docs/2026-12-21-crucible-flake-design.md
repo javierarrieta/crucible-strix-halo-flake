@@ -109,8 +109,8 @@ needs one source that the module and the bump tooling both read:
 | `inkling2-5.10` | `turboderp/Inkling-2-Mini-exl3@sc_5.10bpw` | ~20 GB | Same family, other quant. |
 | `glm5` | `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` | ~109 GB | GLM-5.3-Flash; MIT. |
 | `glm5-91g` | `tekosML/GLM-5.3-Flash-EXL3-91GB@main` † | ~98 GB | Same family, other pack. |
-| `deepseek` | `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw@main` † | ~328 GB + 189 GiB NVMe | Needs NVMe expert streaming; documented as a larger host commitment. |
-| `deepseek-1017` | `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68bpw` | ~333 GB + 189 GiB NVMe | Same family, other pack. |
+| `deepseek` | `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw@main` † | ~321 GB total (189 GiB NVMe engram) | Needs NVMe expert streaming; documented as a larger host commitment. |
+| `deepseek-1017` | `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68bpw` | ~327 GB total (189 GiB NVMe ngram) | Same family, other pack. |
 
 † Upstream's catalog floats these entries on `main`. `profiles.json` pins each
 to the full commit sha captured at implementation time (Hugging Face API /
@@ -204,7 +204,7 @@ Carried over from halogen's proven design, with crucible-specific additions
   states plainly that this removes instant rollback (the health gate's
   rollback-then-redeploy path needs the old tree).
 - 3+: cheap insurance at the cost of the selected profile's version trees —
-  the catalog spans ~16 GB (inkling2) to ~333 GB (deepseek-1017); offered for
+  the catalog spans ~16 GB (inkling2) to ~327 GB (deepseek-1017); offered for
   hosts with spare volume.
 
 ### Metrics
