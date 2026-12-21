@@ -738,8 +738,9 @@ in
       example = "/var/lib/crucible-models";
       description = ''
         Base directory for the weights. The mounted path is
-        <modelsBaseDir>/<modelProfile>/current when download.toVersionedDir,
-        else <modelsBaseDir>/<modelProfile>. Required.
+        <modelsBaseDir>/<modelProfile>/current when download.enable and
+        download.toVersionedDir are both true, else
+        <modelsBaseDir>/<modelProfile>. Required.
       '';
     };
 

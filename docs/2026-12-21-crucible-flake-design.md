@@ -69,7 +69,7 @@ Mirrors `services.halogenFlash.*` so both modules read alike:
 | `podmanHome` | str, `/var/lib/crucible` | `$HOME` for the unit in rootless mode: image layers and stray state. Unused for root runs. |
 | `image` | str, digest-pinned GHCR reference | Full `name:tag@sha256:...`. The pull unit fetches it and publishes it under a constant local tag (`localhost/crucible:pinned`) that the role units run, so the digest is confined to the pull unit — a digest in the role unit's ExecStart puts the download inside the outage. With `pull.enable = false`, the role units run `image` directly. A bare tag is allowed but warned against (mutable; see pull semantics below). |
 | `pull.enable` | bool, true | A oneshot unit pulls the pinned image before start, with retries and an "already local" fallback (see below). |
-| `modelsBaseDir` | str, required | Base directory; the mounted path is `<modelsBaseDir>/<modelProfile>/current` when `download.toVersionedDir`, else `<modelsBaseDir>/<modelProfile>`. |
+| `modelsBaseDir` | str, required | Base directory; the mounted path is `<modelsBaseDir>/<modelProfile>/current` when `download.enable` and `download.toVersionedDir` are both true, else `<modelsBaseDir>/<modelProfile>`. |
 | `modelProfile` | str | Selects one built-in (or host-defined) profile. Unknown name = eval error listing the available ones. |
 | `profiles` | attrsOf profile | Built-ins merged with host overrides; a host can add new entries (new family/pack). Fields: `label`, `repo`, `revision`, `exclude`, `environment`, `serveArgs`. |
 | `port` | int, 8790 | Host port for the OpenAI-compatible endpoint (upstream default; deliberately not halogen's 8731). |
