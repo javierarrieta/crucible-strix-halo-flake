@@ -21,6 +21,23 @@
 let
   cfg = config.services.crucible;
 
+  # The built-in catalog, supplied per FIELD at lib.mkDefault priority via
+  # imported modules. Option defaults are dropped wholesale by any host
+  # assignment before the attrsOf per-key merge runs (a host setting one
+  # field would replace the whole catalog); mkDefault definitions instead
+  # lose per key, so a host entry merges field-by-field over the built-in
+  # one, `environment` merges per key, and hosts may add new entries.
+  builtinProfiles = builtins.fromJSON (builtins.readFile ./profiles.json);
+  builtinModules = lib.flatten (lib.mapAttrsToList (name: entry:
+    lib.mapAttrsToList (field: value:
+      if field == "environment"
+      then lib.mapAttrsToList (k: v: {
+             config.services.crucible.profiles.${name}.environment.${k} = lib.mkDefault v;
+           }) value
+      else { config.services.crucible.profiles.${name}.${field} = lib.mkDefault value; }
+    ) entry
+  ) builtinProfiles);
+
   # The active catalog entry. The throwing lookup makes an unknown
   # modelProfile an eval error listing the available names no matter which
   # binding forces it first; the assertion below produces the same message
@@ -658,6 +675,8 @@ let
   };
 in
 {
+  imports = builtinModules;
+
   options.services.crucible = {
     enable = lib.mkEnableOption
       "crucible-strix-halo, the ROCm inference server for AMD Strix Halo (gfx1151)";
@@ -756,11 +775,12 @@ in
           };
         };
       }));
-      default = builtins.fromJSON (builtins.readFile ./profiles.json);
       description = ''
-        The model catalog. Built-ins from nixos/profiles.json merged with host
-        definitions: a host entry merges field-by-field over the built-in one,
-        and hosts may add new entries for packs the catalog does not carry.
+        The model catalog. Built-ins from nixos/profiles.json arrive at
+        mkDefault priority, so they merge with host definitions instead of
+        being replaced by them: a host setting one field of a built-in
+        keeps the built-in's other fields, `environment` merges per key, and
+        hosts may add new entries for packs the catalog does not carry.
       '';
     };
 

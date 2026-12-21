@@ -138,7 +138,8 @@ lines **but are family-aware**, not global:
   documents them; the module never invents tuning.
 
 A host overriding a profile entry merges it field-by-field over the
-built-in one, and hosts may add entries for packs the catalog does not carry.
+built-in one, `environment` merges per key, and hosts may add entries
+for packs the catalog does not carry.
 
 ## Weights lifecycle (non-blocking, configurable retention)
 

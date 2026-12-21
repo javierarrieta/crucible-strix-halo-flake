@@ -67,7 +67,7 @@ device-group access for `/dev/kfd` and `/dev/dri`.
 | `pull.enable` | bool, true | A oneshot unit pulls the pinned image before start, with retries and an "already in local storage" fallback keyed on the **manifest** digest (never the config id). The role units are ordered after it (`After=`/`Wants=`, never `Requires=`): a dead registry must not take a running server down. |
 | `modelsBaseDir` | str, required | Base directory; the mounted path is `<modelsBaseDir>/<modelProfile>/current` when `download.enable` **and** `download.toVersionedDir` are both true, else `<modelsBaseDir>/<modelProfile>`. |
 | `modelProfile` | str, `""` | Selects one built-in (or host-defined) profile. Unknown **or unset** name = eval error listing the available ones. |
-| `profiles` | attrsOf profile, the built-in catalog | The 13 built-ins from `nixos/profiles.json`, as an option default. **Assigning this option from a host replaces the whole catalog** — see [Built-in profiles](#4-built-in-profiles). Fields per entry: `label`, `repo`, `revision`, `exclude`, `environment`, `serveArgs`. |
+| `profiles` | attrsOf profile, the built-in catalog | The 13 built-ins from `nixos/profiles.json` as an **additive catalog**: a host definition merges in field-by-field over the built-in one, `environment` merges per key, and hosts may add new entries — see [Built-in profiles](#4-built-in-profiles). Fields per entry: `label`, `repo`, `revision`, `exclude`, `environment`, `serveArgs`. |
 | `port` | int, 8790 | Host port for the OpenAI-compatible endpoint (upstream default; deliberately not halogen's 8731). |
 | `bindAddress` | str, `"127.0.0.1"` | Address the published port binds. Loopback means `127.0.0.1`, `::1`, or `localhost`. See [Security](#6-security). |
 | `apiKeyFile` | null or path, `null` | SOPS-provisioned key file mounted read-only and passed as `--api-key-file`; required when `bindAddress` is not loopback. |
@@ -123,54 +123,33 @@ than a guess.
 
 ### Adding or overriding a profile
 
-**Assigning `services.crucible.profiles` from a host replaces the built-in
-catalog; it does not merge into it.** The 13 built-ins arrive as an option
-default, and NixOS drops every lower-priority definition before the per-key
-merge runs — so the first host assignment to `services.crucible.profiles.*`
-leaves only what the host wrote.
-
-The failure mode is quiet and then loud. Adding one new entry drops the other
-twelve:
+The catalog is **additive**: the built-ins are supplied at `lib.mkDefault`
+priority, so host definitions merge into them rather than replacing them. A
+host may add a new family or override specific fields of a built-in. Scalars
+and lists (`label`, `repo`, `revision`, `exclude`, `serveArgs`) replace when
+the host sets them; otherwise the built-in value is used. `environment`
+merges **per key**, so setting one variable keeps its siblings:
 
 ```nix
-# WRONG: the catalog is now exactly one entry; every built-in is gone.
-services.crucible.profiles.hostpack = { label = "…"; repo = "…"; revision = "…"; };
-```
+# Add a pack the catalog does not carry. label, repo and revision are
+# required; the other 13 built-ins are untouched.
+services.crucible.profiles.hostpack = {
+  label = "Host pack";
+  repo = "owner/repo";
+  revision = "0000000000000000000000000000000000000000";
+};
 
-Restating a single field of a built-in is worse, because `repo` and `revision`
-have no defaults: the entry survives with those two undefined and evaluation
-fails with *"The option `services.crucible.profiles.<name>.repo' was accessed
-but has no value defined"* — or, if the affected profile is not the active one,
-the active profile simply disappears from the catalog and `modelProfile` stops
-resolving.
-
-```nix
-# WRONG: inkling2 keeps its label but loses repo and revision; eval fails.
+# Override one field of a built-in; its other fields keep their values.
 services.crucible.profiles.inkling2.label = "my label";
+
+# Override one environment variable of a built-in; siblings are kept.
+services.crucible.profiles."flash-next".environment.CRUCIBLE_TWIN = "0";
 ```
 
-The working pattern is to start from the shipped catalog and extend it, so the
-built-ins are still there:
-
-```nix
-services.crucible.profiles =
-  builtins.fromJSON (builtins.readFile "${inputs.crucible}/nixos/profiles.json")
-  // {
-    # A pack the catalog does not carry. label, repo and revision are required.
-    hostpack = {
-      label = "Host pack";
-      repo = "owner/repo";
-      revision = "0000000000000000000000000000000000000000";
-    };
-    # Or restate a built-in entry in full, every field:
-    # flash-next = (builtins.fromJSON
-    #   (builtins.readFile "${inputs.crucible}/nixos/profiles.json")).flash-next
-    #   // { serveArgs = [ "--ctx" "131072" ]; };
-  };
-```
-
-(`inputs.crucible` is whatever you named this flake's input; the interpolation
-needs the flake source as a store path, which a flake input already is.)
+`tests/test-profile-catalog.sh` pins this semantics: the default catalog
+evaluates with all 13 built-ins, a host addition keeps them all, a field
+override preserves the built-in's other fields, and one env-var override
+keeps its siblings.
 
 One caveat about the per-profile `exclude` field: it is part of the entry
 schema, but the fetch does **not** read it. Exclusions come from the
@@ -340,13 +319,14 @@ scripts/bump-crucible.sh --set-profile <name> --repo <owner/repo> [--rev <ref>]
 
 ## 10. Testing
 
-Four files under `tests/` — three runnable suites and the Nix render harness
+Five files under `tests/` — four runnable suites and the Nix render harness
 they share. **None requires a GPU**: the Nix tests are render-and-grep and the
 pull-script test is stub-driven, the same discipline halogen's suite uses.
 
 | File | What it pins |
 |---|---|
 | `tests/test-eval-errors.sh` | The eval-time assertions, positively and negatively: unknown and unset `modelProfile` (with the available-profiles listing), non-loopback bind without `apiKeyFile`, rootless user without a declared uid, empty `download.revision`, `versionsToKeep = 0`, plus the positive controls and the halogen mutual exclusion. |
+| `tests/test-profile-catalog.sh` | The additive catalog semantics: the default catalog evaluates with all 13 built-ins; a host-added family keeps every built-in; overriding a built-in field preserves its `repo`/`exclude`/`environment`/`serveArgs`; overriding one `environment` key keeps its siblings; an unknown `modelProfile` lists the built-ins plus host additions; a host-added `modelProfile` evaluates. |
 | `tests/test-unit-invariance.sh` | The generated unit text: the crash-safe stop path (`ExecStop` `-`-prefixed with the `-t 130` drain, `ExecStopPost` backstop, `TimeoutStopSec` above the drain), `--replace`, the container contract, no `--network=host`, the loopback publish, rootless `HOME`/`XDG_RUNTIME_DIR`/`User=`, byte-invariance of every unit across revision bumps, the intent file's two lines and the path unit's wiring, the sync unit's root/`[Unit]` `StartLimit*`/no-`RemainAfterExit` shape, the retention numbers baked into the script, the unversioned render's blocking `ExecStartPre` fetch, the profile switch legitimately rewriting the weights unit, and the digest confined to the pull unit. |
 | `tests/test-pull-script.sh` | Executes the real rendered pull script against stub `podman`/`systemctl`/`runuser`: the happy path, the manifest-digest offline fallback succeeding on a manifest match and **refusing** a config id, the bare-tag fallback warning, two of the hand-off marker's three states (completed and pending; the absent-marker branch is not separately pinned), in-script retries, and the privilege drop targeting the declared service user. Every absolute store path it stubs is first proved to exist and be executable. |
 | `tests/unit-invariance.nix` | The render harness: evaluates the module for a configuration and dumps every generated unit as `KEY=value` text for the shell suites to grep. Not a suite itself. |
@@ -377,12 +357,3 @@ Not implemented here, deliberately:
   (`.github/workflows/bump-image.yml`) that opens a PR when upstream moves;
   this repo ships no workflow yet. `scripts/bump-crucible.sh --check` is the
   piece that would drive one.
-- **Known gap — `profiles` does not merge.** The design document and the
-  `profiles` option description in `nixos/module.nix` both promise that a host
-  entry merges field-by-field over the built-in one. It does not: the built-ins
-  are an option default, which NixOS discards before the per-key merge, so the
-  first host assignment replaces the catalog (reproduced — see
-  [Built-in profiles](#4-built-in-profiles)). Fixing the merge is deferred; until
-  then, use the base-catalog pattern above. Both the design sentence and the
-  option description are wrong as implemented and should be corrected alongside
-  the fix.
