@@ -332,6 +332,26 @@ pull-script test is stub-driven, the same discipline halogen's suite uses.
 | `tests/test-pull-script.sh` | Executes the real rendered pull script against stub `podman`/`systemctl`/`runuser`: the happy path, the manifest-digest offline fallback succeeding on a manifest match and **refusing** a config id, the bare-tag fallback warning, two of the hand-off marker's three states (completed and pending; the absent-marker branch is not separately pinned), in-script retries, and the privilege drop targeting the declared service user. Every absolute store path it stubs is first proved to exist and be executable. |
 | `tests/unit-invariance.nix` | The render harness: evaluates the module for a configuration and dumps every generated unit as `KEY=value` text for the shell suites to grep. Not a suite itself. |
 
+### The systemd verification gate
+
+`scripts/verify-units.sh` renders the four crucible units for both `root` and
+`ollama` from this flake's locked nixpkgs and runs the pinned
+`systemd-analyze verify` over them. Because verify's exit status also fails on
+environmental noise (unrealized store paths, `Unit sysinit.target not found`),
+the gate fails only on fatal markers — `Unbalanced quoting`, `bad unit file
+setting`, `fatal error` — and guards against verifying nothing at all (a render
+that produces no units fails the gate). It needs nothing beyond `nix` and
+`jq`: no GPU, root, or network. Run it directly:
+
+```bash
+bash scripts/verify-units.sh
+```
+
+CI (`.github/workflows/ci.yml`) runs all four suites plus the gate on every
+pull request and push to `main`, as shell steps rather than flake `checks`:
+the suites resolve `<nixpkgs>` and build with it in the shell, and hermetic
+sandbox builds would need nested Nix.
+
 ## 11. License boundary
 
 - **This flake** — module, tests, tooling, docs: **MIT** (`LICENSE` at repo root).
@@ -354,7 +374,9 @@ Not implemented here, deliberately:
   choose a profile, run the first weight download, migrate clients from
   `halogen-current` to Crucible's model id, swap the health-gate check, and do
   the GTT mutual-exclusion rollout.
-- **CI**: halogen-flash-flake ships a scheduled bump workflow
-  (`.github/workflows/bump-image.yml`) that opens a PR when upstream moves;
-  this repo ships no workflow yet. `scripts/bump-crucible.sh --check` is the
-  piece that would drive one.
+- **Scheduled bump CI**: this repo does ship a test workflow
+  (`.github/workflows/ci.yml` — the four suites and the verification gate on
+  every pull request and push to `main`, see [Testing](#10-testing)), but not
+  a scheduled bump workflow like halogen-flash-flake's
+  `.github/workflows/bump-image.yml`, which opens a PR when upstream moves.
+  `scripts/bump-crucible.sh --check` is the piece that would drive one.

@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - name: Eval-error suite
+        run: bash tests/test-eval-errors.sh
+      - name: Profile-catalog suite
+        run: bash tests/test-profile-catalog.sh
+      - name: Unit-invariance suite
+        run: bash tests/test-unit-invariance.sh
+      - name: Pull-script suite
+        run: bash tests/test-pull-script.sh
+      - name: Systemd verification gate
+        run: bash scripts/verify-units.sh
