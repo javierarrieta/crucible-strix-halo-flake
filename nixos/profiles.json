@@ -34,7 +34,7 @@
   "flash-next": {
     "label": "Qwen3.8-Flash-Next EXL3 4.05, ~110 GB",
     "repo": "turboderp/Qwen3.8-Flash-Next-exl3",
-    "revision": "4.05bpw_h6_ng6",
+    "revision": "55a732e0c4c3d4614bc42b68493bb930d9b02c0a",
     "exclude": [],
     "environment": {
       "CRUCIBLE_PLE_HOST": "1",
@@ -55,7 +55,7 @@
   "flash-next-96g": {
     "label": "Qwen3.8-Flash-Next EXL3 3.05, ~90 GB",
     "repo": "turboderp/Qwen3.8-Flash-Next-exl3",
-    "revision": "3.05bpw_h5_ng5",
+    "revision": "69e33439ae950f17bcbe95c98f117d80f759ab6d",
     "exclude": [],
     "environment": {
       "CRUCIBLE_PLE_HOST": "1",
@@ -72,7 +72,7 @@
   "flash-next-4.18": {
     "label": "Qwen3.8-Flash-Next EXL3 4.18, ~125 GB",
     "repo": "turboderp/Qwen3.8-Flash-Next-exl3",
-    "revision": "4.18bpw_h6_ng8",
+    "revision": "9796a106f998afbeb1cfd9adca0cdf057c7eae00",
     "exclude": [],
     "environment": {
       "CRUCIBLE_PLE_HOST": "1",
@@ -97,7 +97,7 @@
   "inkling2-5.10": {
     "label": "Inkling-2-Mini EXL3 5.10, ~20 GB",
     "repo": "turboderp/Inkling-2-Mini-exl3",
-    "revision": "sc_5.10bpw",
+    "revision": "c5096665f698357a69c2b0eedf4ad090ce08ad7a",
     "exclude": [],
     "environment": {},
     "serveArgs": []
@@ -105,7 +105,7 @@
   "glm5": {
     "label": "GLM-5.3-Flash EXL3 2.60, ~109 GB",
     "repo": "turboderp/GLM-5.3-Flash-exl3",
-    "revision": "sc_2.60bpw",
+    "revision": "24781209f2862a939cc21e01d256c943bd1a58a3",
     "exclude": [],
     "environment": {},
     "serveArgs": []
@@ -129,7 +129,7 @@
   "deepseek-1017": {
     "label": "DeepSeek-V4.1-Flash 1017 EXL3 1.68, ~327 GB total (189 GiB NVMe ngram)",
     "repo": "turboderp/DeepSeek-V4.1-Flash-1017-exl3",
-    "revision": "1.68bpw",
+    "revision": "4a72d55980fd56672eec4f9aabdff239fc961a29",
     "exclude": [],
     "environment": { "CRUCIBLE_PLE_HOST": "1" },
     "serveArgs": []
