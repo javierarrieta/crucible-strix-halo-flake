@@ -16,6 +16,8 @@
   pull ? null,
   user ? null,
   toVersioned ? true,
+  download ? true,
+  repo ? null,
   versionsToKeep ? 2,
   metricsDir ? "",
   bind ? null,
@@ -37,10 +39,12 @@ let
           modelsBaseDir = modelsBaseDir;
           modelProfile = profile;
           download = {
-            enable = true;
+            enable = download;
             toVersionedDir = toVersioned;
             versionsToKeep = versionsToKeep;
           } // (if rev != null then { revision = rev; } else { }) // (
+            if repo != null then { inherit repo; } else { }
+          ) // (
             if exclude != [ ] then { inherit exclude; } else { }
           );
           metricsTextfileDir = metricsDir;
@@ -101,9 +105,11 @@ let
 
   pathUnit = ev.config.systemd.paths."crucible-weights" or { };
   pathCfg = pathUnit.pathConfig or { };
+  timerUnit = ev.config.systemd.timers."crucible-weights" or { };
+  timerCfg = timerUnit.timerConfig or { };
 in
 ''
-  ### PROFILE=${profile} TOVERSIONED=${if toVersioned then "true" else "false"}
+  ### PROFILE=${profile} TOVERSIONED=${if toVersioned then "true" else "false"} DOWNLOAD=${if download then "true" else "false"}
   PINNED_IMAGE=${ev.config.services.crucible.image}
   RUN_IMAGE=${if ev.config.services.crucible.pull.enable then "local" else "pinned"}
   ${dumpUnit "crucible"}
@@ -113,6 +119,10 @@ in
   PATH_description=${pathUnit.description or ""}
   PATH_wantedBy=${builtins.toString (pathUnit.wantedBy or [ ])}
   ${dumpSection "PATH_CFG" pathCfg}
+  ### TIMER crucible-weights
+  TIMER_description=${timerUnit.description or ""}
+  TIMER_wantedBy=${builtins.toString (timerUnit.wantedBy or [ ])}
+  ${dumpSection "TIMER_CFG" timerCfg}
   ### ETC
   ETC_TARGET=${ev.config.environment.etc."crucible/target-revision".text or "<none>"}
 ''

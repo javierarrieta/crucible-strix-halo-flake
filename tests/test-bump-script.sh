@@ -65,6 +65,7 @@ models_status=200
 models_sha=""
 revision_status=200
 revision_sha=""
+revision_body_raw=""
 transport_fail=0
 token="stub-token"
 # shellcheck disable=SC1090
@@ -124,7 +125,11 @@ case "$url" in
     ;;
   https://huggingface.co/api/models/*/revision/*)
     if [ "$revision_status" = 200 ]; then
-      write_body "{\"sha\":\"$revision_sha\"}"
+      if [ -n "$revision_body_raw" ]; then
+        write_body "$revision_body_raw"
+      else
+        write_body "{\"sha\":\"$revision_sha\"}"
+      fi
     else
       write_body '{}'
     fi
@@ -267,7 +272,7 @@ assert_rc() { # expected desc
 }
 
 assert_out_has() { # needle desc
-  if printf '%s' "$LAST_OUT" | grep -qF -- "$1"; then
+  if grep -qF -- "$1" <<< "$LAST_OUT"; then
     ok "$2"
   else
     fail "$2 (output missing '$1')"
@@ -276,7 +281,7 @@ assert_out_has() { # needle desc
 }
 
 assert_out_lacks() { # needle desc
-  if printf '%s' "$LAST_OUT" | grep -qF -- "$1"; then
+  if grep -qF -- "$1" <<< "$LAST_OUT"; then
     fail "$2 (output unexpectedly contains '$1')"
     printf '%s\n' "$LAST_OUT" | sed 's/^/    /' >&2
   else
@@ -431,6 +436,22 @@ write_curl_config "manifest_digest=$DIGEST_A" "revision_status=404"
 run_bump --check
 assert_rc 1 "404 profile sha pin exits 1"
 assert_out_has "UNRESOLVABLE: testpack@$SHA_PROF no longer exists" "404 profile sha pin is reported UNRESOLVABLE"
+
+# A 200 whose body is not a JSON object (a truncated transfer, an intermediary's
+# error page) is a tooling anomaly: UNVERIFIED (exit 2), never UNRESOLVABLE
+# (exit 1) — the endpoint did not answer, so nothing is proven stale. The value
+# is quoted in the config line because the stub SOURCES it and the body
+# contains spaces.
+reset_case
+set_image_default "$PIN_A"
+cat > "$TREPO/nixos/profiles.json" <<EOF
+{"testpack":{"label":"Test Pack","repo":"owner/testpack","revision":"$SHA_PROF","exclude":[],"environment":{},"serveArgs":[]}}
+EOF
+write_curl_config "manifest_digest=$DIGEST_A" "revision_status=200" 'revision_body_raw="<html><body>502 Bad Gateway</body></html>"'
+run_bump --check
+assert_rc 2 "non-JSON 200 body exits 2 (UNVERIFIED, not UNRESOLVABLE)"
+assert_out_has "UNVERIFIED: testpack@$SHA_PROF -- revision endpoint returned a non-JSON body" "non-JSON 200 body is reported UNVERIFIED"
+assert_out_lacks "UNRESOLVABLE" "non-JSON 200 body is not classified unresolvable"
 
 reset_case
 set_image_default "$PIN_A"

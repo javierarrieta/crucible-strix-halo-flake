@@ -38,11 +38,19 @@
 #     in the restart marker), so a fetch on a path where that tree is older
 #     than `active` cannot delete rollback material the running server may
 #     still be bound to (case 18);
-#   - an unsafe revision in the intent ('feature/x', '../x') is refused before
-#     any fetch or restart (case 19);
+#   - an unsafe revision in the intent ('feature/x', '../x', '-x', 'x y') is
+#     refused before any fetch or restart (case 19);
 #   - an inactive/masked role unit is not try-restarted or required to become
 #     active: the flip, prune, marker and complete metric still succeed, with
-#     zero try-restart calls (case 20).
+#     zero try-restart calls (case 20);
+#   - the post-restart verification is evidence, not hope: a unit that comes
+#     back failed, in auto-restart, or never at all (stuck activating with an
+#     unchanged ExecMainStartTimestamp) fails the run with the metric at
+#     `failed`, `current` already flipped and no restart marker (cases
+#     21-23);
+#   - an unknowable live tree (`current` is not a symlink) while a server
+#     unit is active skips the pre-flip prune, so rollback material cannot be
+#     deleted out from under the running container (case 24).
 #
 # Nothing here needs root, network, or a GPU. The stubs are shell scripts
 # that log their argv and obey scenario state files under $WORK; the script
@@ -155,7 +163,7 @@ sed -e "s|$HF_BIN|$STUB/hf|g" \
     -e "s|$SYSTEMCTL_BIN|$STUB/systemctl|g" \
     "$SCRIPT" > "$WORK/sync.sh"
 chmod +x "$WORK/sync.sh"
-if tail -n +2 "$WORK/sync.sh" | grep -qE '/nix/store/[^ "]+/bin/'; then
+if grep -qE '/nix/store/[^ "]+/bin/' <<< "$(tail -n +2 "$WORK/sync.sh")"; then
   fail "a store binary path survived the stub rewrite"
   tail -n +2 "$WORK/sync.sh" | grep -oE '/nix/store/[^ "]+/bin/[a-z-]+' | sort -u | sed 's/^/    /'
 else
@@ -167,6 +175,13 @@ fi
 #   hf_fail      exists => `hf download` exits 1
 #   intent_move  exists => copied over the intent file when hf runs, modelling
 #               a bump that lands mid-fetch
+#   restart_fail exists => try-restart exits 1
+#   role_inactive   exists => is-active fails (inactive/masked role unit)
+#   role_failed     exists => show reports ActiveState=failed
+#   role_auto_restart exists => after a restart, show reports activating /
+#               auto-restart
+#   role_stuck      exists => after a restart, show reports activating / start
+#               with a FIXED ExecMainStartTimestamp (never comes back)
 cat > "$STUB/hf" <<'STUB'
 #!/usr/bin/env bash
 # Log the argv, then model a download: create the --local-dir and put a
@@ -195,24 +210,64 @@ STUB
 
 cat > "$STUB/systemctl" <<'STUB'
 #!/usr/bin/env bash
-# Record argv BOUNDARIES, not a joined string. try-restart obeys restart_fail;
-# is-active succeeds unless role_inactive models an inactive/masked role unit.
+# Record argv BOUNDARIES, not a joined string. try-restart obeys restart_fail
+# and bumps a counter the ExecMainStartTimestamp reads, so the sync's
+# verification loop can tell a new instance from the old one; is-active
+# succeeds unless role_inactive models an inactive/masked role unit; show
+# answers the verification probes from the scenario files.
 printf 'systemctl' >> "$CALLS_SYSTEMCTL"
 for _a in "$@"; do printf ' [%s]' "$_a" >> "$CALLS_SYSTEMCTL"; done
 printf '\n' >> "$CALLS_SYSTEMCTL"
 case "$1" in
-  try-restart) [ -f "$WORK/restart_fail" ] && exit 1; exit 0 ;;
+  try-restart)
+    echo $(( $(cat "$WORK/restart_count" 2>/dev/null || echo 0) + 1 )) > "$WORK/restart_count"
+    [ -f "$WORK/restart_fail" ] && exit 1
+    exit 0 ;;
   is-active) [ -f "$WORK/role_inactive" ] && exit 1; exit 0 ;;
+  show)
+    prop=""
+    for _a in "$@"; do case "$_a" in --property=*) prop="${_a#--property=}";; esac; done
+    _count="$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"
+    case "$prop" in
+      ActiveState)
+        if [ -f "$WORK/role_failed" ]; then echo failed
+        elif [ -f "$WORK/role_auto_restart" ] && [ "$_count" -ge 1 ]; then echo activating
+        elif [ -f "$WORK/role_stuck" ] && [ "$_count" -ge 1 ]; then echo activating
+        else echo active; fi ;;
+      SubState)
+        if [ -f "$WORK/role_failed" ]; then echo failed
+        elif [ -f "$WORK/role_auto_restart" ] && [ "$_count" -ge 1 ]; then echo auto-restart
+        elif [ -f "$WORK/role_stuck" ] && [ "$_count" -ge 1 ]; then echo start
+        else echo running; fi ;;
+      ExecMainStartTimestamp)
+        # The timestamp must CHANGE when a restart is issued, or the
+        # verification cannot tell the new instance from the old one still
+        # draining. role_stuck models a unit that never comes back: fixed
+        # timestamp, never active.
+        if [ -f "$WORK/role_stuck" ]; then echo "ts-stuck"
+        else echo "ts-$_count"; fi ;;
+      *) echo "" ;;
+    esac
+    exit 0 ;;
   *) printf 'unexpected systemctl call: %s\n' "$*" >> "$WORK/error.log"; exit 1 ;;
 esac
 STUB
 
-chmod +x "$STUB/hf" "$STUB/systemctl"
+cat > "$STUB/sleep" <<'STUB'
+#!/usr/bin/env bash
+# The restart-verification backoff, made instant for the harness. Deliberately
+# silent: the call log belongs to hf/systemctl assertions, and the timeout
+# cases assert on the exit code and the stderr message, not on the sleep count.
+exit 0
+STUB
+
+chmod +x "$STUB/hf" "$STUB/systemctl" "$STUB/sleep"
 
 # --- harness -----------------------------------------------------------------
 reset() {
   : > "$CALLS"; : > "$CALLS_SYSTEMCTL"; rm -f "$WORK/error.log"
   rm -f "$WORK/hf_fail" "$WORK/restart_fail" "$WORK/intent_move" "$WORK/role_inactive"
+  rm -f "$WORK/role_failed" "$WORK/role_auto_restart" "$WORK/role_stuck" "$WORK/restart_count"
   rm -rf "$MODELS" "$METRICS"
   mkdir -p "$MODELS"
   write_intent "$PROFILE" "$REV_A"
@@ -607,7 +662,10 @@ else
 fi
 
 echo "--- 19) unsafe revision in the intent: refuse before fetch or restart ---"
-for badrev in "feature/x" "../x"; do
+# The runtime guard must mirror the eval regex [A-Za-z0-9][A-Za-z0-9._-]*
+# exactly: a leading non-alphanumeric ('-x', '../x') or ANY character outside
+# the allowed set ('/' in feature/x, a space in 'x y') is refused.
+for badrev in "feature/x" "../x" "-x" "x y"; do
   reset
   write_intent "$PROFILE" "$badrev"
   run_script
@@ -639,6 +697,84 @@ if grep -qF 'no active server unit' "$WORK/out"; then
   ok "stdout reports the skipped restart"
 else
   fail "stdout lacks the skipped-restart report"; sed 's/^/  | /' "$WORK/out"
+fi
+
+echo "--- 21) restart verification: a unit that comes back failed fails the run ---"
+# try-restart exits 0 even when the new instance dies. The sync must not take
+# that as success: ActiveState=failed after the restart fails the run, with
+# `current` already flipped (the tree is on disk) and no restart marker.
+reset
+touch "$WORK/role_failed"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a restart that left the unit failed exited 0"; else ok "failed-after-restart exits non-zero (rc=$RC)"; fi
+expect_eq "flip happened before the verification" "$REV_A" "$(current_target)"
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+expect_eq "no restart marker for an unverified restart" "<absent>" "$(restart_marker_of)"
+if grep -qF 'failed or in auto-restart' "$WORK/err"; then
+  ok "stderr explains the verification failure"
+else
+  fail "stderr lacks the verification explanation"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 22) restart verification: auto-restart is a failed hand-off, not a slow one ---"
+# A Restart=on-failure role unit shows SubState=auto-restart while it waits to
+# be restarted; that must fail the run at once rather than burn the wait.
+reset
+touch "$WORK/role_auto_restart"
+run_script
+if [ "$RC" -eq 0 ]; then fail "an auto-restart unit exited 0"; else ok "auto-restart exits non-zero (rc=$RC)"; fi
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+expect_eq "no restart marker" "<absent>" "$(restart_marker_of)"
+expect_eq "current flipped (the tree is on disk)" "$REV_A" "$(current_target)"
+
+echo "--- 23) restart verification: a unit that never comes back times out ---"
+# Stuck activating with an UNCHANGED ExecMainStartTimestamp: the verification
+# can never see a new instance, so the bounded wait must expire and fail the
+# run instead of hanging or publishing `complete`.
+reset
+touch "$WORK/role_stuck"
+export CRUCIBLE_RESTART_WAIT=1 CRUCIBLE_RESTART_INTERVAL=1
+run_script
+unset CRUCIBLE_RESTART_WAIT CRUCIBLE_RESTART_INTERVAL
+if [ "$RC" -eq 0 ]; then fail "a stuck restart exited 0"; else ok "stuck restart exits non-zero (rc=$RC)"; fi
+if grep -qF 'not confirmed active within' "$WORK/err"; then
+  ok "stderr reports the verification timeout"
+else
+  fail "stderr lacks the timeout report"; sed 's/^/  ! /' "$WORK/err"
+fi
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+expect_eq "no restart marker" "<absent>" "$(restart_marker_of)"
+expect_eq "current flipped (the tree is on disk)" "$REV_A" "$(current_target)"
+
+echo "--- 24) unknowable live tree: the pre-flip prune is skipped while a unit is active ---"
+# `current` is a real directory, not a symlink: the tree a running server is
+# bound to cannot be determined, so the pre-flip prune (which protects only
+# `$active` = "") could delete rollback material out from under the container.
+# It must skip instead. The fetch then fails, so the post-flip prune never
+# runs and both seeded trees must survive untouched.
+reset
+write_intent "$PROFILE" "$REV_C"
+seed_tree "$REV_A" "$(expected_marker "$REV_A")" "2020-01-01 00:00:00"
+seed_tree "$REV_B" "$(expected_marker "$REV_B")" "2030-01-01 00:00:00"
+mkdir -p "$PROFILE_DIR/current"
+touch "$WORK/hf_fail"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a failed fetch with an unknowable live tree exited 0"; else ok "run fails on the fetch (rc=$RC)"; fi
+if [ -d "$PROFILE_DIR/versions/$REV_A" ]; then
+  ok "older complete tree survived the skipped pre-flip prune"
+else
+  fail "the pre-flip prune deleted rollback material while the live tree was unknowable"
+fi
+if [ -d "$PROFILE_DIR/versions/$REV_B" ]; then
+  ok "newer complete tree survived"
+else
+  fail "the pre-flip prune deleted the newer tree too"
+fi
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+if grep -qF 'skipping the pre-flip prune' "$WORK/err"; then
+  ok "stderr explains the skipped prune"
+else
+  fail "stderr lacks the skipped-prune explanation"; sed 's/^/  ! /' "$WORK/err"
 fi
 
 echo

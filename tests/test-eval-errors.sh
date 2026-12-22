@@ -63,7 +63,7 @@ eval_case() {
       fail "$name: expected successful eval, got rc=$rc:"; printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
     fi
   else
-    if [ $rc -ne 0 ] && printf '%s\n' "$out" | grep -qE "$pattern"; then
+    if [ $rc -ne 0 ] && grep -qE "$pattern" <<< "$out"; then
       ok "$name"
     else
       fail "$name: expected eval error matching /$pattern/, got rc=$rc:"
@@ -143,7 +143,7 @@ out="$(nix-instantiate --eval --strict --expr "
     checked = builtins.all checkCrucibleAssertion ev.config.assertions;
   in builtins.seq checked \"evaluated\"
 " 2>&1)"; rc=$?
-if [ $rc -ne 0 ] && printf '%s\n' "$out" | grep -qE 'mutually exclusive|GTT'; then
+if [ $rc -ne 0 ] && grep -qE 'mutually exclusive|GTT' <<< "$out"; then
   ok "both enabled -> eval error"
 else
   fail "both enabled: expected eval error, got rc=$rc"; printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
@@ -237,16 +237,16 @@ NIXEOF
 sed -i "s|@REPO@|$REPO|g" "$user_expr_file"
 out="$(nix eval --impure --json --file "$user_expr_file" 2>&1)"; rc=$?
 rm -f "$user_expr_file"
-if [ $rc -eq 0 ] && printf '%s\n' "$out" | grep -q '"userAssertions":"clean"'; then
+if [ $rc -eq 0 ] && grep -q '"userAssertions":"clean"' <<< "$out"; then
   ok "valid rootless declaration emits no failed users.users.ollama assertions"
 else
   fail "valid rootless declaration tripped a user assertion (rc=$rc):"
   printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
 fi
 if [ $rc -eq 0 ] \
-  && printf '%s\n' "$out" | grep -qF '"Z /var/lib/crucible-models/flash-next - ollama ollama - -"' \
-  && printf '%s\n' "$out" | grep -qF '"d /var/lib/crucible-models/flash-next 0755 ollama ollama - -"' \
-  && ! printf '%s\n' "$out" | grep -qF '"Z /var/lib/crucible-models/flash-next 0755'; then
+  && grep -qF '"Z /var/lib/crucible-models/flash-next - ollama ollama - -"' <<< "$out" \
+  && grep -qF '"d /var/lib/crucible-models/flash-next 0755 ollama ollama - -"' <<< "$out" \
+  && ! grep -qF '"Z /var/lib/crucible-models/flash-next 0755' <<< "$out"; then
   ok "tmpfiles Z fixes ownership without changing mode; d owns dir 0755"
 else
   fail "tmpfiles rules wrong (rc=$rc):"
@@ -274,6 +274,31 @@ eval_case "simple tag download.revision -> ok" ok "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
      download.revision = "v0.51.4_rc-1"; }' \
   "should-not-match"
+# A host-added profile KEY is interpolated into the weights paths just like a
+# revision, so the same single-component rule applies to it — the known-profile
+# assertion alone would let "a/b" through when the catalog carries it.
+eval_case "host profile name with slash -> error" err \
+  '[ { services.crucible.profiles."a/b" = { label = "x"; repo = "o/p"; revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; }; } ]' \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "a/b"; }' \
+  "safe single path component"
+eval_case "modelsBaseDir empty -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = ""; modelProfile = "flash-next"; }' \
+  "modelsBaseDir must be an absolute path"
+eval_case "modelsBaseDir relative -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "var/lib/models"; modelProfile = "flash-next"; }' \
+  "modelsBaseDir must be an absolute path"
+eval_case "modelsBaseDir / -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/"; modelProfile = "flash-next"; }' \
+  "modelsBaseDir must be an absolute path"
+eval_case "rootless podmanHome empty -> error" err \
+  '[ { users.groups.ollama = { }; users.users.ollama = { isSystemUser = true; uid = 27002; group = "ollama"; }; } ]' \
+  '{ enable = true; user = "ollama"; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     podmanHome = ""; }' \
+  "podmanHome must be an absolute path"
+eval_case "root default podmanHome unchecked -> ok" ok "[]" \
+  '{ enable = true; modelProfile = "flash-next"; modelsBaseDir = "/var/lib/crucible-models";
+     podmanHome = ""; }' \
+  "should-not-match"
 eval_case "unknown modelProfile -> error listing profiles" err "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "nope"; }' \
   "flash-next|qwen4|available"
@@ -288,6 +313,43 @@ eval_case "versionsToKeep = 1 -> ok" ok "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
      download.versionsToKeep = 1; }' \
   "should-not-match"
+
+# --- the unpinned-image warning fires in BOTH pull modes ---------------------
+# With pull off the role units run cfg.image directly, so an unpinned image is
+# equally dangerous there; a gate on pull.enable stayed silent exactly when
+# the image ran with no digest to fall back on. Uppercase hex is accepted and
+# normalised, so it must NOT warn.
+BARE_TAG="ghcr.io/jaedync/crucible-strix-halo:v0.51.4"
+UPPER_PINNED="ghcr.io/jaedync/crucible-strix-halo:v0.51.4@sha256:C746345B848183F8A91B930DF84FC1C005318B6856DB5E8C2CB6B14D619D5BAA"
+warn_count() { # pull-enable, image-or-empty -> number of digest warnings
+  nix-instantiate --eval --strict --expr "
+    let
+      mod = import $REPO/nixos/module.nix;
+      ev = import <nixpkgs/nixos/lib/eval-config.nix> {
+        system = \"x86_64-linux\";
+        modules = [ mod { system.stateVersion = \"26.05\"; } {
+          services.crucible = {
+            enable = true;
+            modelsBaseDir = \"/var/lib/crucible-models\";
+            modelProfile = \"flash-next\";
+            pull.enable = $1;
+          } // (if \"$2\" == \"\" then { } else { image = \"$2\"; });
+        } ];
+      };
+      hits = builtins.filter (w: builtins.match \".*not digest-pinned.*\" w != null) ev.config.warnings;
+    in builtins.length hits
+  " 2>/dev/null
+}
+warn_case() { # name expect-pull image expect-count
+  local got
+  got="$(warn_count "$2" "$3")"
+  if [ "$got" = "$4" ]; then ok "$1"; else fail "$1: expected $4 digest warning(s), got $got"; fi
+}
+warn_case "pinned default image, pull on: no warning" true "" 0
+warn_case "bare tag, pull on: warned" true "$BARE_TAG" 1
+warn_case "bare tag, pull off: warned" false "$BARE_TAG" 1
+warn_case "pinned default image, pull off: no warning" false "" 0
+warn_case "uppercase digest accepted, pull off: no warning" false "$UPPER_PINNED" 0
 
 echo
 if [ $status -eq 0 ]; then echo "ALL PASS"; else echo "FAILURES PRESENT"; fi

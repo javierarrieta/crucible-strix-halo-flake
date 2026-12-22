@@ -356,12 +356,20 @@ check_profiles() {
       http_get "${HF_API}/models/${repo}/revision/${rev}"
       case "$CURL_RC/$HTTP_STATUS" in
         0/200)
-          live="$(jq -r '.sha // empty' < "$HTTP_BODY")"
-          if [ "$live" = "$rev" ]; then
-            echo "  ok(sha): $name@$rev still resolves"
+          # A 200 whose body is not a JSON object (a truncated transfer, an
+          # intermediary's error page) is a tooling anomaly, not proof the pin
+          # is gone: report UNVERIFIED (exit 2), never UNRESOLVABLE (exit 1).
+          if ! jq -e 'type == "object"' < "$HTTP_BODY" > /dev/null 2>&1; then
+            echo "  UNVERIFIED: $name@$rev -- revision endpoint returned a non-JSON body (http 200)" >&2
+            CHECK_UNVERIFIED=1
           else
-            echo "  UNRESOLVABLE: $name is pinned to $rev but $repo resolves that revision to ${live:-no sha}" >&2
-            CHECK_FAILED=1
+            live="$(jq -r '.sha // empty' < "$HTTP_BODY")"
+            if [ "$live" = "$rev" ]; then
+              echo "  ok(sha): $name@$rev still resolves"
+            else
+              echo "  UNRESOLVABLE: $name is pinned to $rev but $repo resolves that revision to ${live:-no sha}" >&2
+              CHECK_FAILED=1
+            fi
           fi
           ;;
         */404)

@@ -134,7 +134,7 @@ done
 # Fix guard: a bare `runuser` is not on a unit's PATH, so every invocation must
 # be a store path. See the podman() comment in nixos/module.nix for why the
 # unit PATH cannot be relied on; comments are excluded, at any indent.
-if grep -vE '^[[:space:]]*#' "$SCRIPT" | grep -qE '(^|[^/[:alnum:]])runuser([[:space:]]|$)'; then
+if grep -qE '(^|[^/[:alnum:]])runuser([[:space:]]|$)' <<< "$(grep -vE '^[[:space:]]*#' "$SCRIPT")"; then
   fail "the script invokes runuser by bare name; it will not resolve in the unit"
 else
   ok "runuser is invoked by store path, not by bare name"
@@ -152,7 +152,7 @@ stubify() { # script out
   chmod +x "$2"
   # Nothing may still exec a real store binary: line 1 is the shebang, which
   # runs bash and is deliberately left alone.
-  if tail -n +2 "$2" | grep -qE '/nix/store/[^ "]+/bin/'; then
+  if grep -qE '/nix/store/[^ "]+/bin/' <<< "$(tail -n +2 "$2")"; then
     fail "an absolute store path survived the stub rewrite in $2"
     tail -n +2 "$2" | grep -oE '/nix/store/[^ "]+/bin/[a-z-]+' | sort -u | sed 's/^/    /'
   fi
@@ -174,6 +174,11 @@ stubify "$SCRIPT" "$WORK/pull.sh"
 #   role_failed         exists => role unit ActiveState=failed
 #   role_auto_restart   exists => role unit ActiveState=activating,
 #                       SubState=auto-restart (Restart=on-failure armed)
+#   role_stuck          exists => after a restart the role unit reports
+#                       activating/start with a FIXED ExecMainStartTimestamp:
+#                       it never comes back, so the verification must time
+#                       out (before the first restart it reports active, so it
+#                       is enumerated like a healthy unit)
 #   restart_fail        exists => `systemctl try-restart` exits 1
 #   tag_fail            exists => `podman tag` exits 1 without persisting state
 # Encoded ref: slashes -> %. Every stub invocation appends one line to
@@ -270,18 +275,22 @@ case "$1" in
       ActiveState)
         if [ -f "$WORK/role_failed" ]; then echo failed
         elif [ -f "$WORK/role_auto_restart" ]; then echo activating
+        elif [ -f "$WORK/role_stuck" ] && [ "$(cat "$WORK/restart_count" 2>/dev/null || echo 0)" -ge 1 ]; then echo activating
         elif [ -f "$WORK/role_down" ]; then echo inactive
         else echo active; fi ;;
       SubState)
         if [ -f "$WORK/role_auto_restart" ]; then echo auto-restart
+        elif [ -f "$WORK/role_stuck" ] && [ "$(cat "$WORK/restart_count" 2>/dev/null || echo 0)" -ge 1 ]; then echo start
         elif [ -f "$WORK/role_failed" ]; then echo failed
         elif [ -f "$WORK/role_down" ]; then echo dead
         else echo running; fi ;;
       ExecMainStartTimestamp)
         # The timestamp must CHANGE when a restart is issued, or the script's
         # verification cannot tell the new instance from the old one still
-        # draining. The stub bumps a counter on every try-restart.
-        echo "ts-$(cat "$WORK/restart_count" 2>/dev/null || echo 0)" ;;
+        # draining. The stub bumps a counter on every try-restart — except
+        # for role_stuck, which models a unit that never comes back.
+        if [ -f "$WORK/role_stuck" ]; then echo "ts-stuck"
+        else echo "ts-$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"; fi ;;
       *) echo "" ;;
     esac
     exit 0 ;;
@@ -330,7 +339,7 @@ reset() {
   : > "$CALLS"; : > "$CALLS_SYSTEMCTL"; rm -f "$WORK/error.log"
   # Every scenario state file must be wiped, or one case leaks into the next.
   rm -f "$WORK/pull_fail" "$WORK/pull_attempts" "$WORK/digests_out"
-  rm -f "$WORK/role_down" "$WORK/role_failed" "$WORK/role_auto_restart"
+  rm -f "$WORK/role_down" "$WORK/role_failed" "$WORK/role_auto_restart" "$WORK/role_stuck"
   rm -f "$WORK/restart_fail" "$WORK/restart_count" "$WORK/tag_fail"
   rm -rf "$LOCALDIR" "$IDSDIR" "$STATE"
   mkdir -p "$LOCALDIR" "$IDSDIR" "$STATE"
@@ -700,6 +709,31 @@ if grep -qF 'already names' "$WORK/out" && grep -qF 'server left alone' "$WORK/o
 else
   fail "stdout lacks the already-handed-off skip report"; sed 's/^/  | /' "$WORK/out"
 fi
+
+echo "--- 16) hand-off verification timeout: a stuck unit leaves the marker pending ---"
+# The role unit never comes back after the restart (activating with an
+# unchanged ExecMainStartTimestamp). The bounded wait must expire and fail the
+# run with the marker still `pending:<id>`, so the next run re-issues the
+# restart instead of skipping on a completed marker. The wait bounds are
+# overridden to keep the case fast; the sleep stub makes the backoff instant.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$WORK/role_stuck"
+export CRUCIBLE_HANDOFF_WAIT=2 CRUCIBLE_HANDOFF_INTERVAL=1
+run_script "$IMAGE" "$DIGEST"
+unset CRUCIBLE_HANDOFF_WAIT CRUCIBLE_HANDOFF_INTERVAL
+expect_eq "exit code" 1 "$RC"
+expect_eq "marker still pending" "pending:$PINNED_ID" "$(marker_content)"
+expect_eq "restart was issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+if grep -qF 'not confirmed active within' "$WORK/err"; then
+  ok "stderr reports the verification timeout"
+else
+  fail "stderr lacks the timeout report"; sed 's/^/  ! /' "$WORK/err"
+fi
+# The tag DID move before the restart (the timeout comes after the tag step);
+# assert it so the case cannot pass by failing before the hand-off.
+expect_eq "tag moved before the restart" 1 "$(stub_calls "podman tag")"
 
 echo "--- the rootless drop targets the declared service user ---"
 if [ "$(stub_calls "runuser")" -ge 1 ]; then

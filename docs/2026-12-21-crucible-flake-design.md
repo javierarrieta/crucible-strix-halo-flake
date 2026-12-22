@@ -67,7 +67,7 @@ Mirrors `services.halogenFlash.*` so both modules read alike:
 | `enable` | bool, false | Enable the units. |
 | `user` | str, `"root"` | systemd `User=` for the units. Non-root = rootless podman (linger, subuid/subgid, setuid helpers, tmpfiles all handled, as in halogen's module). llm01 will set `ollama`. Rootless users must be declared validly (exactly one of `isSystemUser`/`isNormalUser`, a `uid`, and a non-empty `group`/matching group; asserted at eval time). The weights sync unit and the pull unit are the exceptions: always root (see Weights lifecycle). |
 | `podmanHome` | str, `/var/lib/crucible` | `$HOME` for the unit in rootless mode: image layers and stray state. Unused for root runs. |
-| `image` | str, digest-pinned GHCR reference | Full `name:tag@sha256:...`. The pull unit fetches it and publishes it under a constant local tag (`localhost/crucible:pinned`) that the role units run, so the digest is confined to the pull unit — a digest in the role unit's ExecStart puts the download inside the outage. With `pull.enable = false`, the role units run `image` directly. A bare tag is allowed, but warned against when `pull.enable = true` (mutable; the offline fallback then only means "a tag exists locally"; see pull semantics below). |
+| `image` | str, digest-pinned GHCR reference | Full `name:tag@sha256:...`. The pull unit fetches it and publishes it under a constant local tag (`localhost/crucible:pinned`) that the role units run, so the digest is confined to the pull unit — a digest in the role unit's ExecStart puts the download inside the outage. With `pull.enable = false`, the role units run `image` directly. A bare tag is allowed, but warned against in either pull mode (mutable; with the pull on the offline fallback only means "a tag exists locally", with the pull off the role units run the mutable reference directly; see pull semantics below). |
 | `pull.enable` | bool, true | A oneshot unit pulls the pinned image before start, with retries and an "already local" fallback (see below). |
 | `modelsBaseDir` | str, required | Base directory; the mounted path is `<modelsBaseDir>/<modelProfile>/current` when `download.enable` and `download.toVersionedDir` are both true, else `<modelsBaseDir>/<modelProfile>`. |
 | `modelProfile` | str | Selects one built-in (or host-defined) profile. Unknown name = eval error listing the available ones. |
@@ -164,8 +164,11 @@ Carried over from halogen's proven design, with crucible-specific additions
   running server until it is restarted.
 - `nixos-rebuild switch` writes the intent file
   `/etc/crucible/target-revision` (profile + revision) and returns
-  immediately. A `crucible-weights.path` unit watches it and starts the
-  background sync unit when it changes.
+  immediately. A `crucible-weights.path` unit watches the `/etc/crucible`
+  directory (not the symlink: every activation re-points it, and an inotify
+  watch on a symlink lands on an abandoned inode) and starts the background
+  sync unit when it changes; a hourly `crucible-weights.timer` backstops the
+  watch so a missed event converges within the hour instead of stalling.
 - Revisions are single safe path components (full commit shas or simple
   tags matching `[A-Za-z0-9][A-Za-z0-9._-]*`; no `/`, no leading `.`, no
   whitespace): an eval-time assertion checks the effective target revision
@@ -504,7 +507,10 @@ crucible-strix-halo-flake/
   invalidated before a re-fetch, and the pre-flip prune protects the last
   verified-restart tree. Case 19 refuses unsafe intent revisions; case 20
   models an inactive/masked role unit (zero `try-restart`, flip/marker/
-  complete metric still succeed).
+  complete metric still succeed). Cases 21-24 pin the post-flip restart
+  verification (a failed, auto-restarting, or never-arriving unit each fail
+  the run with `failed` and no restart marker) and the pre-flip prune skip
+  while the live tree is unknowable and a unit is active.
 - `tests/test-bump-script.sh`: offline suite for the real bump tool against a
   temp copy with stub curl/git — `--check` digest pins (ok/stale/
   unverified), bare mutable tag resolves as `UNVERIFIED` (exit 2) while a
@@ -518,7 +524,7 @@ crucible-strix-halo-flake/
   with exit 3 and no writes, catalog fields preserved; `--image` rewrites
   only the module image default line and rejects unknown repos.
 - `scripts/verify-units.sh` + CI (`.github/workflows/ci.yml`): the gate
-  renders exactly the four units for `root` and `ollama` from the locked
+  renders exactly the five units for `root` and `ollama` from the locked
   nixpkgs (asserting the sorted unit-name set matches) and runs the pinned
   `systemd-analyze verify`, failing on fatal markers and on a vacuous or
   mismatched render rather than trusting verify's noise-prone exit code. CI

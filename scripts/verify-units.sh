@@ -108,12 +108,12 @@ NIXEOF
   sed -e "s|@REPO@|$REPO|g" -e "s|@USER@|$user|g" "$expr_file" > "$expr_file.tmp"
   mv "$expr_file.tmp" "$expr_file"
   nix eval --impure --raw --file "$expr_file" > "$WORK/units-$user.json"
-  # Teeth guard: the contract is exactly four rendered units per user
-  # (role service, weights path + service, pull service). A vacuous render,
-  # a missing unit, or an unexpected extra unit is a failure, not a skip —
-  # verify must judge the full intended unit set.
+  # Teeth guard: the contract is exactly five rendered units per user
+  # (role service, weights path + service + timer, pull service). A vacuous
+  # render, a missing unit, or an unexpected extra unit is a failure, not a
+  # skip — verify must judge the full intended unit set.
   local expected actual unit
-  expected="$(printf '%s\n' crucible-pull.service crucible-weights.path crucible-weights.service crucible.service | sort)"
+  expected="$(printf '%s\n' crucible-pull.service crucible-weights.path crucible-weights.service crucible-weights.timer crucible.service | sort)"
   actual="$(jq -r 'keys[]' "$WORK/units-$user.json" | sort)"
   if [ "$actual" != "$expected" ]; then
     echo "gate FAILED: render for $user unit set mismatch" >&2
@@ -121,7 +121,7 @@ NIXEOF
     echo "  actual:   $(printf '%s' "$actual" | tr '\n' ' ')" >&2
     return 1
   fi
-  echo "render $user: 4 units"
+  echo "render $user: 5 units"
   for unit in $actual; do
     jq -r --arg u "$unit" '.[$u]' "$WORK/units-$user.json" > "$OUT/$user-$unit"
     if [ ! -s "$OUT/$user-$unit" ]; then

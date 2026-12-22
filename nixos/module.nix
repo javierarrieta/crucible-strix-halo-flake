@@ -109,12 +109,17 @@ let
   # moved since it was reviewed.
   imageParts =
     let
-      parts = builtins.match "(.*)@(sha256:[0-9a-f]{64})" cfg.image;
+      # Uppercase hex is accepted and normalised to lowercase: registries and
+      # podman's manifest-digest listing serve lowercase, and CRUCIBLE_DIGEST
+      # is compared against that listing, so an uppercase pin must still be
+      # recognised as pinned — and matched — rather than silently demoted to
+      # "bare tag".
+      parts = builtins.match "(.*)@(sha256:[0-9a-fA-F]{64})" cfg.image;
     in
     if parts != null then
       {
         ref = builtins.elemAt parts 0;
-        digest = builtins.elemAt parts 1;
+        digest = lib.toLower (builtins.elemAt parts 1);
       }
     else
       {
@@ -166,7 +171,10 @@ let
   # tree (podman would happily create an empty bind source). Unversioned with
   # downloads on: blocking fetch (halogen's unversioned pattern) — this is
   # the one place the revision legitimately appears in unit text. Downloads
-  # off: the operator owns the dir; only require it to exist.
+  # off: the operator owns the dir; require it to exist AND to be free of the
+  # versioned layout — a profile dir left over from toVersionedDir holds its
+  # pack under versions/<revision>/, and mounting it directly would hand the
+  # server an empty /models instead of an error.
   #
   # Every path is interpolated through toString: a raw "${currentLink}" in a
   # double-quoted string is coerced by Nix into a store path, which would
@@ -200,7 +208,24 @@ let
       in
       lib.concatStringsSep " " (map sysdArg hfArgv)
     else
-      lib.concatStringsSep " " (map sysdArg [ "${pkgs.coreutils}/bin/test" "-d" (toString profileDir) ]);
+      # A script rather than an argv guard: the versioned-layout check is
+      # multi-step and its message has to tell the operator what to do about
+      # a stale layout. The text embeds profileDir (never the revision), so
+      # the unit stays byte-invariant across revision bumps.
+      pkgs.writeShellScript "crucible-weights-precheck" ''
+        set -eu
+        dir=${lib.escapeShellArg (toString profileDir)}
+        if [ ! -d "$dir" ]; then
+          echo "crucible: weights dir $dir does not exist; with download.enable = false the operator owns this directory" >&2
+          exit 1
+        fi
+        if [ -e "$dir/versions" ] || [ -L "$dir/current" ]; then
+          echo "crucible: $dir still holds the VERSIONED weights layout (versions/ or current)." >&2
+          echo "crucible: with download.enable = false this module mounts $dir directly as /models, and the server would find no pack there." >&2
+          echo "crucible: move the pack files to the top level of $dir and remove versions/ and current, or re-enable download.enable to keep the managed layout." >&2
+          exit 1
+        fi
+      '';
 
   # Fetch the pinned revision, prune what it displaced, then move the server
   # onto it. Runs as root regardless of `user`: it restarts the role units via
@@ -258,9 +283,16 @@ let
 
     # Installed before anything can fail, so a failure that happens before the
     # intent file is even readable still publishes `failed` instead of leaving
-    # a previous run's `complete` on the wire while the unit churns. The
-    # success paths clear the trap so they are not overwritten on the way out.
-    trap 'write_metric failed' EXIT
+    # a previous run's `complete` on the wire while the unit churns — and it
+    # stays armed to the last line: a run that dies in the post-flip prune has
+    # already moved `current` and restarted the server, and the wire must not
+    # keep reporting the pre-flip `pending` as if nothing happened. The flag
+    # is what the success paths raise instead of disarming the trap: every
+    # terminal metric write (`complete`, or the requeue's `pending`) happens
+    # before the flag goes up, so the trap only ever fires for runs that ended
+    # without publishing their own outcome.
+    metricDone=0
+    trap 'if [ "$metricDone" -eq 0 ]; then write_metric failed; fi' EXIT
 
     # The intent is two lines: profile name, then revision. The revision is
     # run-time state, not build-time text (see the comment above).
@@ -268,8 +300,13 @@ let
       echo "crucible-weights: $intentFile not readable; nothing to do" >&2
       exit 1
     fi
-    intentProfile="$(sed -n '1p' "$intentFile" | tr -d '[:space:]')"
-    revision="$(sed -n '2p' "$intentFile" | tr -d '[:space:]')"
+    # Normalisation strips ONLY carriage returns (a CRLF-edited intent must
+    # still parse). Nothing else: whitespace inside the revision is unsafe
+    # content the guard below has to see and refuse — `tr -d '[:space:]'`
+    # here once turned a hand-edited 'x y' into the safe-looking 'xy' and
+    # walked straight past the guard (test-weights case 19 pins it).
+    intentProfile="$(sed -n '1p' "$intentFile" | tr -d '\r')"
+    revision="$(sed -n '2p' "$intentFile" | tr -d '\r')"
 
     # Profile-mismatch guard. A stale unit definition triggered against a
     # different profile's intent would sync the wrong repo into the wrong
@@ -285,11 +322,13 @@ let
       exit 1
     fi
     # Defense in depth for the eval-time revision assertion: a revision is a
-    # single directory name under versions/. Anything that could escape the
-    # tree ('..', a leading '.', a '/') or break path handling (whitespace)
-    # is refused before targetDir is computed or anything is fetched.
+    # single directory name under versions/. The two patterns mirror the eval
+    # regex [A-Za-z0-9][A-Za-z0-9._-]* exactly — a leading character outside
+    # [A-Za-z0-9] ('.', '-', '_', '/', whitespace) or ANY character outside
+    # the allowed set — so a hand-edited intent cannot pass what the module
+    # would have refused at eval time.
     case "$revision" in
-      .*|*/*|*[[:space:]]*)
+      [^A-Za-z0-9]*|*[!A-Za-z0-9._-]*)
         echo "crucible-weights: unsafe revision '$revision' in $intentFile; refusing to sync (revisions must be a single safe path component)" >&2
         exit 1
         ;;
@@ -301,8 +340,10 @@ let
     # inode it was created from, so flipping the link never disturbs the
     # running server.
     active=""
+    liveKnown=0
     if [ -L "$currentLink" ]; then
       active="$(basename "$(readlink "$currentLink")")"
+      liveKnown=1
     fi
 
     # Completion marker: identifies the tree as a finished download of THIS
@@ -355,8 +396,8 @@ let
     # the marker.
     if [ "$active" = "$revision" ] && [ "$needFetch" -eq 0 ] && [ "$restartOk" = "$revision" ]; then
       echo "crucible-weights: revision $revision already active and complete, nothing to do"
-      trap - EXIT
       write_metric complete
+      metricDone=1
       exit 0
     fi
 
@@ -439,7 +480,27 @@ let
     # the very tree the server may still be bound to. The post-flip prune
     # enforces retention once the restart is verified.
     if [ "$active" != "$revision" ] || [ "$needFetch" -eq 1 ]; then
-      prune $((versionsToKeep - 1)) "$active" "$revision" "$restartOk"
+      # The pre-flip prune protects `$active` as the live tree. When the live
+      # tree is UNKNOWABLE (`current` is not a symlink — missing, or replaced
+      # by a real directory) but a server unit is active, that protection
+      # names nothing: the running container is still bound to some tree, and
+      # pruning could delete the very rollback material it needs. Skip the
+      # prune and say so — the post-flip prune still enforces retention once
+      # the flip and restart are verified.
+      skipPrune=0
+      if [ "$liveKnown" -eq 0 ] && [ -n "$restartUnits" ]; then
+        for _u in $restartUnits; do
+          if "$systemctl" is-active --quiet "$_u"; then
+            skipPrune=1
+            break
+          fi
+        done
+      fi
+      if [ "$skipPrune" -eq 1 ]; then
+        echo "crucible-weights: $currentLink is not a symlink and a server unit is active; the live tree is unknowable, skipping the pre-flip prune" >&2
+      else
+        prune $((versionsToKeep - 1)) "$active" "$revision" "$restartOk"
+      fi
     fi
 
     if [ "$needFetch" -eq 1 ]; then
@@ -462,35 +523,71 @@ let
     # not the pre-flip target.
     active="$revision"
 
-    trap - EXIT
-
     # The new tree is on disk and linked; now it is safe to move the active
     # server units onto it. Only units that are active right now are
-    # try-restarted and verified: an inactive or masked unit must not fail the
-    # sync (it will load the flipped current on its next start), and
-    # try-restart exits 0 even for a unit that fails to come back, so active
-    # units are checked after the restart rather than publishing `complete`
-    # over a dead server.
+    # try-restarted: an inactive or masked unit must not fail the sync (it
+    # will load the flipped current on its next start). But try-restart
+    # exiting 0 proves nothing about the new instance — the role unit is
+    # Type=simple, so the job completes as soon as podman run has forked, and
+    # a container that dies while loading weights still leaves the unit
+    # `active` for a moment. Verification is therefore the same evidence the
+    # pull unit waits for: ActiveState=active with a CHANGED
+    # ExecMainStartTimestamp, i.e. a NEW main process. A unit that reports
+    # failed or auto-restart fails the run at once; a unit still mid-restart
+    # is waited for (the stop drain alone is TimeoutStopSec=180, so the
+    # default wait is sized above it); a timeout fails the run. Failure
+    # exits need no explicit metric write: the EXIT trap publishes `failed`,
+    # and the restart marker below is only written after verification, so a
+    # retry redoes the restart.
     if [ -n "$restartUnits" ]; then
       activeRestartUnits=""
+      declare -A beforeTs
       for _u in $restartUnits; do
         if "$systemctl" is-active --quiet "$_u"; then
           activeRestartUnits="$activeRestartUnits $_u"
+          beforeTs[$_u]="$("$systemctl" show "$_u" --property=ExecMainStartTimestamp --value 2>/dev/null || echo none)"
         fi
       done
       if [ -n "$activeRestartUnits" ]; then
         echo "crucible-weights: restarting$activeRestartUnits to load $revision"
         if ! "$systemctl" try-restart $activeRestartUnits; then
           echo "crucible-weights: restart of$activeRestartUnits failed" >&2
-          write_metric failed
           exit 1
         fi
-        for _u in $activeRestartUnits; do
-          if ! "$systemctl" is-active --quiet "$_u"; then
-            echo "crucible-weights: $_u is not active after the restart" >&2
-            write_metric failed
+        # The bounds are overridable so the test harness can exercise the
+        # timeout without waiting minutes (same pattern as the pull unit's
+        # CRUCIBLE_HANDOFF_WAIT).
+        restartWait=''${CRUCIBLE_RESTART_WAIT:-300}
+        restartInterval=''${CRUCIBLE_RESTART_INTERVAL:-5}
+        waited=0
+        while :; do
+          allNew=1
+          anyFailed=0
+          for _u in $activeRestartUnits; do
+            _state="$("$systemctl" show "$_u" --property=ActiveState --value 2>/dev/null || echo unknown)"
+            _substate="$("$systemctl" show "$_u" --property=SubState --value 2>/dev/null || echo unknown)"
+            _ts="$("$systemctl" show "$_u" --property=ExecMainStartTimestamp --value 2>/dev/null || echo none)"
+            if [ "$_state" = failed ] || [ "$_substate" = auto-restart ]; then
+              anyFailed=1
+              allNew=0
+            elif [ "$_state" != active ] || [ "$_ts" = "''${beforeTs[$_u]}" ] || [ "$_ts" = none ]; then
+              # Not up yet, or still the pre-restart instance.
+              allNew=0
+            fi
+          done
+          if [ "$allNew" -eq 1 ]; then
+            break
+          fi
+          if [ "$anyFailed" -eq 1 ]; then
+            echo "crucible-weights: a restarted unit is failed or in auto-restart" >&2
             exit 1
           fi
+          if [ "$waited" -ge "$restartWait" ]; then
+            echo "crucible-weights: restarted units are not confirmed active within ''${restartWait}s" >&2
+            exit 1
+          fi
+          sleep "$restartInterval"
+          waited=$((waited + restartInterval))
         done
       else
         echo "crucible-weights: no active server unit among$restartUnits; skipping restart (inactive or masked units load current on next start)"
@@ -514,6 +611,10 @@ let
     fi
 
     write_metric complete
+    # The run's own outcome is published; from here the trap must stay quiet
+    # (the requeue below exits non-zero on purpose, but it writes its own
+    # `pending` first).
+    metricDone=1
 
     # A bump that landed while this fetch was running is not silently dropped.
     # The path unit activates this service with StartUnit, a no-op while it is
@@ -521,8 +622,8 @@ let
     # up until the next change or a reboot. Exiting non-zero lets the restart
     # policy run the reconciler against the new intent. The metric says
     # `pending`: the newest desired revision is not synced yet.
-    _nowProfile="$(sed -n '1p' "$intentFile" | tr -d '[:space:]')"
-    _nowRevision="$(sed -n '2p' "$intentFile" | tr -d '[:space:]')"
+    _nowProfile="$(sed -n '1p' "$intentFile" | tr -d '\r')"
+    _nowRevision="$(sed -n '2p' "$intentFile" | tr -d '\r')"
     if [ "$_nowProfile" != "$expectedProfile" ] || [ "$_nowRevision" != "$revision" ]; then
       echo "crucible-weights: intent moved to $_nowProfile@$_nowRevision mid-run; requeueing" >&2
       # The metric must report the NEW desired revision while `active` stays on
@@ -755,7 +856,10 @@ let
       # run; the cost of a false completed marker is a silently undeployed
       # bump. The bounds are overridable for the test harness
       # (CRUCIBLE_HANDOFF_WAIT / _INTERVAL).
-      handoffWait=''${CRUCIBLE_HANDOFF_WAIT:-240}
+      # 300 s, not 240: the role unit's stop drain alone is TimeoutStopSec=180
+      # and the new instance still has to fork after that; 240 left no margin
+      # for a full-length drain plus scheduling.
+      handoffWait=''${CRUCIBLE_HANDOFF_WAIT:-300}
       handoffInterval=''${CRUCIBLE_HANDOFF_INTERVAL:-5}
       if [ -n "$runningUnits" ]; then
         waited=0
@@ -969,8 +1073,10 @@ in
         confined to the pull unit: a digest in the role unit's ExecStart would
         put the download inside the outage. With pull.enable = false the role
         units run this reference directly.
-        A bare tag is allowed, but warned against when pull.enable = true
-        (mutable; the offline fallback then only means "a tag exists locally").
+        A bare tag is allowed, but warned against in either pull mode
+        (mutable: with pull.enable = true the offline fallback only means "a
+        tag exists locally"; with pull.enable = false the role units run the
+        mutable reference directly).
         scripts/bump-crucible.sh writes the pinned form.
       '';
     };
@@ -1226,6 +1332,12 @@ in
           # modelProfile assertion alone, not by an early profile lookup throw.
           revisionCheckable = cfg.download.revision != null
             || builtins.hasAttr cfg.modelProfile cfg.profiles;
+          # The profile name is interpolated into the weights paths
+          # (<modelsBaseDir>/<modelProfile>/versions), so a host-added
+          # catalog key must be as safe as a revision: one path component,
+          # no traversal. The empty name is left to the known-profile
+          # assertion, whose message lists the available profiles.
+          profileIsSafe = builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" cfg.modelProfile != null;
         in
         lib.optionals (halogenTreeVisible) [
           {
@@ -1256,6 +1368,18 @@ in
             assertion = !cfg.enable || builtins.hasAttr cfg.modelProfile cfg.profiles;
             message = "services.crucible.modelProfile=${lib.generators.toPretty {} cfg.modelProfile} is not a known profile. Available: ${lib.concatStringsSep ", " profileNames}. Hosts may add entries to services.crucible.profiles.";
           }
+          {
+            assertion = !cfg.enable || cfg.modelProfile == "" || profileIsSafe;
+            message = "services.crucible: modelProfile ${lib.generators.toPretty {} cfg.modelProfile} is not a safe single path component (must match [A-Za-z0-9][A-Za-z0-9._-]*: no '/', no leading '.', no whitespace). Profile names are interpolated into the weights directory (<modelsBaseDir>/<modelProfile>/versions), so a host-added catalog key must be one safe name.";
+          }
+          {
+            assertion = !cfg.enable || (lib.hasPrefix "/" cfg.modelsBaseDir && cfg.modelsBaseDir != "/");
+            message = "services.crucible.modelsBaseDir must be an absolute path other than /: the weights sync creates <modelsBaseDir>/<modelProfile>/versions as root, so an empty, relative, or / value would fetch into the filesystem root.";
+          }
+          {
+            assertion = !cfg.enable || cfg.user == "root" || (lib.hasPrefix "/" cfg.podmanHome && cfg.podmanHome != "/");
+            message = "services.crucible.podmanHome must be an absolute path other than / in rootless mode: it becomes the service user's HOME and a tmpfiles-managed directory, so an empty or relative value puts podman storage at an unpredictable path.";
+          }
         ];
     })
     (lib.mkIf cfg.enable {
@@ -1267,9 +1391,10 @@ in
     (lib.mkIf (cfg.enable && versionedActive) {
       # The declared intent: profile name, then revision. Written on every
       # activation; its bytes change only when the profile or the pinned
-      # revision changes, so a no-change deploy fires nothing. environment.etc
-      # (not tmpfiles) because it renames into place atomically and always
-      # exists after activation, which is what PathChanged needs.
+      # revision changes. environment.etc because it is declarative and
+      # always exists after activation — but note that it materialises as a
+      # SYMLINK that every activation re-points, which is why the watch below
+      # lives on the DIRECTORY, not on the file.
       environment.etc."crucible/target-revision".text =
         "${cfg.modelProfile}\n${targetRevision}\n";
     })
@@ -1309,12 +1434,41 @@ in
         };
       };
 
-      # The trigger. The deploy only rewrites the intent file; this notices.
+      # The trigger. Two mechanisms, because the intent file is a symlink
+      # that every activation re-points:
+      #
+      # - The path unit watches the /etc/crucible DIRECTORY, not the file.
+      #   environment.etc materialises the intent as a symlink into
+      #   /etc/static, and setup-etc re-points that symlink (unlink + rename)
+      #   on every activation while /etc/static itself moves to a new store
+      #   path. An inotify watch added on the symlink FOLLOWS it at watch
+      #   time and lands on an inode the next activation abandons, so
+      #   PathChanged on the file would fire at most once in the system's
+      #   life. The directory is a real, stable directory, and the rename
+      #   that replaces the symlink inside it fires the watch on every
+      #   switch (a no-change deploy re-points it too; the sync unit's
+      #   no-op path makes that harmless).
+      # - The timer backstops the watch: if it ever misses a change (an /etc
+      #   that cannot be re-pointed, a lost watch), the sync still converges
+      #   within the hour — and a sync that died mid-fetch (host reboot, a
+      #   network outage past the StartLimit budget) is retried without
+      #   waiting for the next deploy. Hourly rather than faster because
+      #   every trigger spends one of the unit's StartLimitBurst=5/3600s
+      #   budget, and a no-op run is pure overhead.
       systemd.paths."crucible-weights" = {
         description = "Watch the declared crucible weights intent";
         wantedBy = [ "multi-user.target" ];
         pathConfig = {
-          PathChanged = "/etc/crucible/target-revision";
+          PathChanged = "/etc/crucible";
+          Unit = "crucible-weights.service";
+        };
+      };
+
+      systemd.timers."crucible-weights" = {
+        description = "Periodic crucible weights sync backstop";
+        wantedBy = [ "multi-user.target" ];
+        timerConfig = {
+          OnCalendar = "hourly";
           Unit = "crucible-weights.service";
         };
       };
@@ -1380,16 +1534,26 @@ in
         };
       };
     })
-    (lib.mkIf (cfg.enable && cfg.pull.enable && imageParts.digest == "") {
+    (lib.mkIf (cfg.enable && imageParts.digest == "") {
       warnings = [
-        ''
-          services.crucible.pull is enabled but services.crucible.image
-          (${cfg.image}) is not digest-pinned. The pull unit fetches a mutable
-          tag, so the container that starts is whatever the registry served at
-          that moment — not necessarily the release that was reviewed — and the
-          "already in local storage" fallback is a guess rather than a proof.
-          Pin it as `name:tag@sha256:<digest>` (scripts/bump-crucible.sh writes
-          this form) or disable the pull.''
+        (if cfg.pull.enable then
+          ''
+            services.crucible.pull is enabled but services.crucible.image
+            (${cfg.image}) is not digest-pinned. The pull unit fetches a mutable
+            tag, so the container that starts is whatever the registry served at
+            that moment — not necessarily the release that was reviewed — and the
+            "already in local storage" fallback is a guess rather than a proof.
+            Pin it as `name:tag@sha256:<digest>` (scripts/bump-crucible.sh writes
+            this form) or disable the pull.''
+        else
+          ''
+            services.crucible.image (${cfg.image}) is not digest-pinned and
+            services.crucible.pull is disabled: the role units run this reference
+            directly, so the container that starts is whatever the registry
+            served at that moment — not necessarily the release that was
+            reviewed. Pin it as `name:tag@sha256:<digest>`
+            (scripts/bump-crucible.sh writes this form).''
+        )
       ];
     })
     # Rootless mode support: linger keeps /run/user/<uid> alive for podman,
