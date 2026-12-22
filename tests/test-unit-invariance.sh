@@ -69,6 +69,30 @@ for needle in '--device /dev/kfd' '--device /dev/dri' 'keep-groups' 'seccomp=unc
 done
 printf '%s\n' "$R" | grep -q -- '-p 127.0.0.1:8790:8790' \
   && ok "loopback port publish on the default network" || fail "missing -p 127.0.0.1:8790:8790"
+# The loopback FAMILY is more than 127.0.0.1: podman parses an unbracketed
+# `-p ::1:host:guest` as something other than a publish address, and
+# `localhost` is a hostname, not a publish address at all. Both must be
+# normalized in the rendered argv.
+V6="$(render "rev = \"$REV_A\"; bind = \"::1\"")"
+# `[` and `]` are outside sysdArg's safe-argv charset, so the publish element
+# is rendered double-quoted: `-p "[::1]:8790:8790"`. That is valid systemd
+# ExecStart syntax — systemd strips the quotes and podman receives the
+# bracketed address as one argv element. The needle allows for the quotes.
+printf '%s\n' "$V6" | grep -qE -- '-p "?\[::1\]:8790:8790' \
+  && ok "IPv6 loopback publishes as [::1]:8790:8790" || fail "IPv6 loopback publish wrong"
+if printf '%s\n' "$V6" | grep -qE -- '-p "?::1:'; then
+  fail "unbracketed -p ::1:... would not parse as a podman publish address"
+else
+  ok "no unbracketed ::1 publish address"
+fi
+LOC="$(render "rev = \"$REV_A\"; bind = \"localhost\"")"
+printf '%s\n' "$LOC" | grep -q -- '-p 127.0.0.1:8790:8790' \
+  && ok "localhost publishes as 127.0.0.1:8790:8790" || fail "localhost publish wrong"
+if printf '%s\n' "$LOC" | grep -q -- '-p localhost:'; then
+  fail "localhost must not be passed as a publish address"
+else
+  ok "no localhost publish address"
+fi
 if printf '%s\n' "$R" | grep -q -- '--network=host\|--network host'; then
   fail "--network=host must never appear"
 else
@@ -267,7 +291,7 @@ fi
 GS="$(cat "$GLM_RENDERED" 2>/dev/null)"
 printf '%s\n' "$GS" | grep -qx 'expectedProfile=glm5' \
   && ok "glm5 script guards on profile glm5" || fail "glm5 script does not carry expectedProfile=glm5"
-printf '%s\n' "$GS" | grep -qx 'profileDir=/var/lib/crucible-models/glm5' \
+printf '%s\n' "$GS" | grep -qx 'profileDir=${CRUCIBLE_PROFILE_DIR:-/var/lib/crucible-models/glm5}' \
   && ok "glm5 script uses the glm5 directory" || fail "glm5 script profileDir wrong"
 printf '%s\n' "$GS" | grep -qx 'repo=turboderp/GLM-5.3-Flash-exl3' \
   && ok "glm5 script fetches the glm5 repo" || fail "glm5 script repo wrong"

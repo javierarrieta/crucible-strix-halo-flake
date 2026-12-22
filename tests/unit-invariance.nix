@@ -18,6 +18,7 @@
   toVersioned ? true,
   versionsToKeep ? 2,
   metricsDir ? "",
+  bind ? null,
 }:
 let
   lib = import (toString <nixpkgs> + "/lib");
@@ -39,7 +40,9 @@ let
           metricsTextfileDir = metricsDir;
         } // (if image != null then { inherit image; } else { }) // (
           if pull != null then { pull.enable = pull; } else { }
-        ) // (if user != null then { inherit user; } else { });
+        ) // (if user != null then { inherit user; } else { }) // (
+          if bind != null then { bindAddress = bind; } else { }
+        );
       }
       # A declared uid on purpose. With none, `config.users.users.<u>.uid` is
       # null and the module renders XDG_RUNTIME_DIR=/run/user/ — root's

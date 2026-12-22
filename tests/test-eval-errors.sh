@@ -68,6 +68,15 @@ eval_case() {
 }
 
 HALOGEN_MODULE="$REPO/../halogen-flash-flake/nixos/module.nix"
+# CI has no sibling halogen-flash-flake checkout. Fall back to a fixture stub
+# that declares the same option surface the mutual-exclusion assert reads, so
+# the case runs everywhere instead of skipping (finding 7): a skipped assert
+# is an unverified success criterion, and the stub keeps the eval honest by
+# declaring nothing the module does not actually read.
+if [ ! -f "$HALOGEN_MODULE" ]; then
+  HALOGEN_MODULE="$REPO/tests/fixtures/halogen-stub.nix"
+fi
+[ -f "$HALOGEN_MODULE" ] || { echo "FAIL: no halogen module or stub found"; exit 1; }
 
 # --- positive controls -------------------------------------------------------
 # The design table pins pull.enable, download.enable and
@@ -98,48 +107,44 @@ eval_case "crucible standalone evaluates" ok "[]" \
   "should-not-match"
 
 # --- the halogen mutual exclusion -------------------------------------------
-if [ ! -f "$HALOGEN_MODULE" ]; then
-  echo "SKIP: halogen-flash-flake not found at $HALOGEN_MODULE (mutual-exclusion cases need it)"
+# Both modules visible and both enabled -> error naming the constraint.
+out="$(nix-instantiate --eval --strict --expr "
+  let
+    mod = import $REPO/nixos/module.nix;
+    halogen = import $HALOGEN_MODULE;
+    ev = import <nixpkgs/nixos/lib/eval-config.nix> {
+      system = \"x86_64-linux\";
+      modules = [
+        mod
+        { system.stateVersion = \"26.05\"; }
+        halogen
+        { services.crucible.enable = true;
+          services.crucible.modelsBaseDir = \"/var/lib/crucible-models\";
+          services.crucible.modelProfile = \"flash-next\";
+          services.halogenFlash.enable = true;
+          services.halogenFlash.modelsDir = \"/var/lib/halogen-models\"; }
+      ];
+    };
+    # Force the assertion boolean first; only when it is false do we look
+    # at the message, and only rethrow this module's own. Unrelated nixpkgs
+    # assertions (filesystems, grub) fail on a minimal eval and their
+    # messages can themselves error, so they must not be forced.
+    checkCrucibleAssertion = a:
+      builtins.seq a.assertion
+        (if a.assertion then true
+         else
+           let r = builtins.tryEval (a ? message && (builtins.substring 0 16 a.message == \"services.crucibl\"));
+           in if r.success && r.value then throw a.message else true);
+    checked = builtins.all checkCrucibleAssertion ev.config.assertions;
+  in builtins.seq checked \"evaluated\"
+" 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && printf '%s\n' "$out" | grep -qE 'mutually exclusive|GTT'; then
+  ok "both enabled -> eval error"
 else
-  # Both modules visible and both enabled -> error naming the constraint.
-  out="$(nix-instantiate --eval --strict --expr "
-    let
-      mod = import $REPO/nixos/module.nix;
-      halogen = import $HALOGEN_MODULE;
-      ev = import <nixpkgs/nixos/lib/eval-config.nix> {
-        system = \"x86_64-linux\";
-        modules = [
-          mod
-          { system.stateVersion = \"26.05\"; }
-          halogen
-          { services.crucible.enable = true;
-            services.crucible.modelsBaseDir = \"/var/lib/crucible-models\";
-            services.crucible.modelProfile = \"flash-next\";
-            services.halogenFlash.enable = true;
-            services.halogenFlash.modelsDir = \"/var/lib/halogen-models\"; }
-        ];
-      };
-      # Force the assertion boolean first; only when it is false do we look
-      # at the message, and only rethrow this module's own. Unrelated nixpkgs
-      # assertions (filesystems, grub) fail on a minimal eval and their
-      # messages can themselves error, so they must not be forced.
-      checkCrucibleAssertion = a:
-        builtins.seq a.assertion
-          (if a.assertion then true
-           else
-             let r = builtins.tryEval (a ? message && (builtins.substring 0 16 a.message == \"services.crucibl\"));
-             in if r.success && r.value then throw a.message else true);
-      checked = builtins.all checkCrucibleAssertion ev.config.assertions;
-    in builtins.seq checked \"evaluated\"
-  " 2>&1)"; rc=$?
-  if [ $rc -ne 0 ] && printf '%s\n' "$out" | grep -qE 'mutually exclusive|GTT'; then
-    ok "both enabled -> eval error"
-  else
-    fail "both enabled: expected eval error, got rc=$rc"; printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
-  fi
+  fail "both enabled: expected eval error, got rc=$rc"; printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
 fi
 eval_case "both modules visible, halogen disabled -> ok" ok \
-  "$( [ -f "$HALOGEN_MODULE" ] && echo "[ (import $HALOGEN_MODULE) ]" || echo "[]" )" \
+  "[ (import $HALOGEN_MODULE) ]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next"; }' \
   "should-not-match"
 

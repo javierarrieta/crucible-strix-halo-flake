@@ -1,0 +1,418 @@
+#!/usr/bin/env bash
+#
+# Executes the REAL weights sync script that the module renders, against stub
+# hf/systemctl, and asserts on the on-disk result: the version trees, the
+# completion markers, the `current` symlink, the restart calls, and the
+# node-exporter textfile.
+#
+# This exists because tests/test-unit-invariance.sh is render-only: it can
+# prove the script's text carries the right needles, but nothing there can
+# reach what the script DOES. The cases below are the ones the review flagged
+# as untested invariants:
+#
+#   - a matching marker with `current` pointing elsewhere (rollback, or a
+#     crash between the marker write and the symlink flip) must re-point and
+#     restart WITHOUT re-fetching — the old code called that "complete" and
+#     exited, making rollback a permanent no-op;
+#   - a tree without a completion marker is a partial: the fetch re-verifies
+#     it, and the prune must never let a NEWER partial evict an OLDER
+#     complete tree (mtime ranking got that exactly backwards);
+#   - an empty or truncated marker must not abort the run (`read -r` on an
+#     empty file returns non-zero, fatal under `set -e`);
+#   - the hand-off restart is verified: a failed restart fails the run and
+#     leaves the metric at `failed`, never `complete`.
+#
+# Nothing here needs root, network, or a GPU. The stubs are shell scripts
+# that log their argv and obey scenario state files under $WORK; the script
+# under test is the one Nix renders, with only the two absolute binary paths
+# rewritten. The rendered unit bakes modelsBaseDir and metricsTextfileDir to
+# temp paths, and CRUCIBLE_INTENT_FILE points at a temp intent file.
+
+set -u
+cd "$(dirname "$0")/.." || exit 1
+REPO="$PWD"
+
+status=0
+ok() { echo "ok: $*"; }
+fail() { echo "NOT OK: $*"; status=1; }
+
+# Resolve <nixpkgs> from the flake's locked input, same as the other suites.
+if [ -z "${NIX_PATH:-}" ] || ! nix-instantiate --eval --expr 'toString <nixpkgs>' >/dev/null 2>&1; then
+  nixpkgs_pinned="$(nix eval --impure --raw --expr \
+    "(builtins.getFlake (toString \"$REPO\")).inputs.nixpkgs.outPath")" || {
+    echo "FAIL: could not resolve the flake's nixpkgs input"; exit 1; }
+  export NIX_PATH="nixpkgs=${nixpkgs_pinned}"
+fi
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+STUB="$WORK/stub"
+CALLS="$WORK/hf.log"
+CALLS_SYSTEMCTL="$WORK/systemctl.log"
+MODELS="$WORK/models"
+INTENT="$WORK/intent"
+METRICS="$WORK/metrics"
+PROFILE_DIR="$MODELS/glm5"
+mkdir -p "$STUB"
+
+PROFILE="glm5"
+REPO_ID="turboderp/GLM-5.3-Flash-exl3"
+REV_A="$(printf 'a%.0s' $(seq 40))"
+REV_B="$(printf 'b%.0s' $(seq 40))"
+REV_C="$(printf 'c%.0s' $(seq 40))"
+
+# Must match the marker grammar in nixos/module.nix; pinned by the cases
+# below, so a grammar change has to update this file too.
+MARKER_NAME=".crucible-weights-complete"
+expected_marker() { printf 'rev=%s|repo=%s|excl=\n' "$1" "$REPO_ID"; }
+
+# --- render and build the real script ---------------------------------------
+# nix-build, NOT nix-instantiate --eval: a derivation read from an eval does
+# not register its output. modelsBaseDir and metricsTextfileDir are baked to
+# temp paths so the rendered script operates entirely inside $WORK.
+cat > "$WORK/expr.nix" <<EOF
+let
+  ev = import <nixpkgs/nixos/lib/eval-config.nix> {
+    system = "x86_64-linux";
+    modules = [
+      $REPO/nixos/module.nix
+      { system.stateVersion = "26.05"; }
+      {
+        services.crucible = {
+          enable = true;
+          modelsBaseDir = "$MODELS";
+          modelProfile = "$PROFILE";
+          metricsTextfileDir = "$METRICS";
+          download.versionsToKeep = 2;   # keep = 1 older tree after a flip
+        };
+      }
+    ];
+  };
+in ev.config.systemd.services."crucible-weights".serviceConfig.ExecStart
+EOF
+SCRIPT="$(nix-build "$WORK/expr.nix" --no-out-link 2>"$WORK/build.err")" || {
+  fail "could not render/build the weights sync script"
+  sed 's/^/    /' "$WORK/build.err"
+  exit 1
+}
+ok "rendered and built the real weights sync script ($SCRIPT)"
+
+# --- the baked binary paths must be the packages the module names ----------
+# The pull suite realises its store paths before stubbing them; the hf
+# package is a large Python closure and realising it in a test would cost
+# more than it proves. Instead the paths are compared against the pinned
+# nixpkgs' own outPaths: that catches exactly the failure class the realise
+# rule exists for (a store path no derivation produces, e.g. the
+# ${pkgs.util-linux}/bin/env mistake), without the download.
+HF_BIN="$(grep -oE '/nix/store/[^ "]+/bin/hf' "$SCRIPT" | head -1)"
+SYSTEMCTL_BIN="$(grep -oE '/nix/store/[^ "]+/bin/systemctl' "$SCRIPT" | head -1)"
+[ -n "$HF_BIN" ] || fail "no hf path in the script"
+[ -n "$SYSTEMCTL_BIN" ] || fail "no systemctl path in the script"
+HF_EXPECT="$(nix-instantiate --eval --expr \
+  "(import <nixpkgs> { system = \"x86_64-linux\"; }).python3Packages.huggingface-hub.outPath + \"/bin/hf\"" 2>/dev/null)"
+SYSTEMCTL_EXPECT="$(nix-instantiate --eval --expr \
+  "(import <nixpkgs> { system = \"x86_64-linux\"; }).systemd.outPath + \"/bin/systemctl\"" 2>/dev/null)"
+HF_EXPECT="$(printf '%s' "$HF_EXPECT" | tr -d '"')"
+SYSTEMCTL_EXPECT="$(printf '%s' "$SYSTEMCTL_EXPECT" | tr -d '"')"
+if [ "$HF_BIN" = "$HF_EXPECT" ]; then
+  ok "hf is the pinned huggingface-hub binary ($HF_BIN)"
+else
+  fail "hf path [$HF_BIN] is not the pinned huggingface-hub binary [$HF_EXPECT]"
+fi
+if [ "$SYSTEMCTL_BIN" = "$SYSTEMCTL_EXPECT" ]; then
+  ok "systemctl is the pinned systemd binary ($SYSTEMCTL_BIN)"
+else
+  fail "systemctl path [$SYSTEMCTL_BIN] is not the pinned systemd binary [$SYSTEMCTL_EXPECT]"
+fi
+
+# Rewrite the two binaries to stubs. Nothing else may name a store binary:
+# line 1 is the shebang, which runs bash and is deliberately left alone.
+sed -e "s|$HF_BIN|$STUB/hf|g" \
+    -e "s|$SYSTEMCTL_BIN|$STUB/systemctl|g" \
+    "$SCRIPT" > "$WORK/sync.sh"
+chmod +x "$WORK/sync.sh"
+if tail -n +2 "$WORK/sync.sh" | grep -qE '/nix/store/[^ "]+/bin/'; then
+  fail "a store binary path survived the stub rewrite"
+  tail -n +2 "$WORK/sync.sh" | grep -oE '/nix/store/[^ "]+/bin/[a-z-]+' | sort -u | sed 's/^/    /'
+else
+  ok "only the shebang references the store after the rewrite"
+fi
+
+# --- stubs -------------------------------------------------------------------
+# Scenario state files under $WORK:
+#   hf_fail      exists => `hf download` exits 1
+#   intent_move  exists => copied over the intent file when hf runs, modelling
+#               a bump that lands mid-fetch
+cat > "$STUB/hf" <<'STUB'
+#!/usr/bin/env bash
+# Log the argv, then model a download: create the --local-dir and put a
+# payload file in it, so the marker write after the fetch has something to
+# sit beside. A failed download must leave the tree WITHOUT a marker; the
+# script's marker write is what proves the difference.
+printf 'hf %s\n' "$*" >> "$CALLS"
+if [ -f "$WORK/intent_move" ]; then
+  cp "$WORK/intent_move" "$CRUCIBLE_INTENT_FILE"
+fi
+if [ -f "$WORK/hf_fail" ]; then
+  echo "stub hf: download failed" >&2
+  exit 1
+fi
+_dir=""
+_prev=""
+for _a in "$@"; do
+  if [ "$_prev" = "--local-dir" ]; then _dir="$_a"; fi
+  _prev="$_a"
+done
+[ -n "$_dir" ] || { echo "stub hf: no --local-dir" >&2; exit 1; }
+mkdir -p "$_dir"
+printf 'payload\n' > "$_dir/model-00001-of-00001.exl3"
+exit 0
+STUB
+
+cat > "$STUB/systemctl" <<'STUB'
+#!/usr/bin/env bash
+# Record argv BOUNDARIES, not a joined string. try-restart obeys restart_fail;
+# is-active always succeeds (the weights script checks it after every restart).
+printf 'systemctl' >> "$CALLS_SYSTEMCTL"
+for _a in "$@"; do printf ' [%s]' "$_a" >> "$CALLS_SYSTEMCTL"; done
+printf '\n' >> "$CALLS_SYSTEMCTL"
+case "$1" in
+  try-restart) [ -f "$WORK/restart_fail" ] && exit 1; exit 0 ;;
+  is-active) exit 0 ;;
+  *) printf 'unexpected systemctl call: %s\n' "$*" >> "$WORK/error.log"; exit 1 ;;
+esac
+STUB
+
+chmod +x "$STUB/hf" "$STUB/systemctl"
+
+# --- harness -----------------------------------------------------------------
+reset() {
+  : > "$CALLS"; : > "$CALLS_SYSTEMCTL"; rm -f "$WORK/error.log"
+  rm -f "$WORK/hf_fail" "$WORK/restart_fail" "$WORK/intent_move"
+  rm -rf "$MODELS" "$METRICS"
+  mkdir -p "$MODELS"
+  write_intent "$PROFILE" "$REV_A"
+}
+
+write_intent() { printf '%s\n%s\n' "$1" "$2" > "$INTENT"; }
+
+seed_tree() { # rev, marker-content-or-EMPTY, mtime-override-or-empty
+  local dir="$PROFILE_DIR/versions/$1"
+  local mtime="${3:-}"
+  mkdir -p "$dir"
+  printf 'payload\n' > "$dir/model-00001-of-00001.exl3"
+  if [ "$2" != EMPTY ]; then
+    printf '%s\n' "$2" > "$dir/$MARKER_NAME"
+  fi
+  if [ -n "$mtime" ]; then
+    # Touch only paths that exist: `touch` CREATES missing files, which would
+    # hand an EMPTY-marker tree a marker file and misclassify it as complete.
+    local f
+    for f in "$dir" "$dir/model-00001-of-00001.exl3" "$dir/$MARKER_NAME"; do
+      [ -e "$f" ] && touch -d "$mtime" "$f"
+    done
+  fi
+}
+
+run_script() {
+  CRUCIBLE_PROFILE_DIR="$PROFILE_DIR" CRUCIBLE_INTENT_FILE="$INTENT" \
+  WORK="$WORK" CALLS="$CALLS" CALLS_SYSTEMCTL="$CALLS_SYSTEMCTL" \
+  PATH="$STUB:$PATH" \
+  bash "$WORK/sync.sh" >"$WORK/out" 2>"$WORK/err"
+  RC=$?
+  if [ -n "${VERBOSE:-}" ]; then
+    sed 's/^/  | /' "$WORK/out"; sed 's/^/  ! /' "$WORK/err"
+  fi
+}
+
+expect_eq() { # label expected actual
+  if [ "$2" = "$3" ]; then ok "$1 = $3"; else fail "$1: expected [$2], got [$3]"; fi
+}
+
+current_target() {
+  if [ -L "$PROFILE_DIR/current" ]; then
+    basename "$(readlink "$PROFILE_DIR/current")"
+  else
+    echo "<none>"
+  fi
+}
+
+marker_of() { # rev -> marker content or <absent>
+  if [ -r "$PROFILE_DIR/versions/$1/$MARKER_NAME" ]; then
+    head -n 1 "$PROFILE_DIR/versions/$1/$MARKER_NAME"
+  else
+    echo "<absent>"
+  fi
+}
+
+metric_state() {
+  if [ -r "$METRICS/crucible-weights.prom" ]; then
+    sed -nE 's/.*state="([a-z]+)".*/\1/p' "$METRICS/crucible-weights.prom" | head -1
+  else
+    echo "<none>"
+  fi
+}
+
+hf_calls() { grep -c '^hf ' "$CALLS" 2>/dev/null || true; }
+restart_calls() { grep -c 'try-restart' "$CALLS_SYSTEMCTL" 2>/dev/null || true; }
+
+echo "--- 1) first sync: fetch, marker, flip, restart, complete ---"
+reset
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "hf called once" 1 "$(hf_calls)"
+expect_eq "hf argv" "hf download $REPO_ID --revision $REV_A --local-dir $PROFILE_DIR/versions/$REV_A" "$(cat "$CALLS")"
+expect_eq "marker content" "$(expected_marker "$REV_A")" "$(marker_of "$REV_A")"
+expect_eq "current -> fetched tree" "$REV_A" "$(current_target)"
+expect_eq "restart command" "systemctl [try-restart] [crucible.service]" "$(cat "$CALLS_SYSTEMCTL" | head -1)"
+expect_eq "metric state" "complete" "$(metric_state)"
+if [ ! -f "$WORK/error.log" ]; then ok "no unexpected stub calls"; else fail "unexpected stub calls"; cat "$WORK/error.log"; fi
+
+echo "--- 2) re-run with the same intent: complete tree already live, no fetch ---"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "no second fetch" 1 "$(hf_calls)"
+expect_eq "no second restart" 1 "$(restart_calls)"
+if grep -qF 'already active and complete' "$WORK/out"; then
+  ok "stdout reports the no-op"
+else
+  fail "stdout lacks the no-op report"; sed 's/^/  | /' "$WORK/out"
+fi
+
+echo "--- 3) rollback: intent returns to an older COMPLETE tree: re-point, no fetch ---"
+# The regression case: the old script saw the matching marker and exited
+# "complete", leaving `current` on the newer tree forever — rollback was a
+# permanent no-op.
+seed_tree "$REV_B" "$(expected_marker "$REV_B")"
+ln -sfn "$PROFILE_DIR/versions/$REV_B" "$PROFILE_DIR/current"
+run_script   # intent is still REV_A from reset
+expect_eq "exit code" 0 "$RC"
+expect_eq "no fetch for the complete tree" 1 "$(hf_calls)"
+expect_eq "current re-pointed to the rollback target" "$REV_A" "$(current_target)"
+if [ "$(restart_calls)" -ge 2 ]; then
+  ok "restart issued for the rollback ($(restart_calls) total)"
+else
+  fail "rollback did not restart the server"
+fi
+expect_eq "metric state" "complete" "$(metric_state)"
+
+echo "--- 4) crash between marker write and flip: complete tree, no current ---"
+# The tree was fetched and marked, but the run died before `mv -T`. The next
+# run must finish the flip WITHOUT re-fetching.
+rm -f "$PROFILE_DIR/current"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "no re-fetch" 1 "$(hf_calls)"
+expect_eq "flip completed" "$REV_A" "$(current_target)"
+
+echo "--- 5) stale marker (different exclusion set): re-fetch, marker rewritten ---"
+reset
+seed_tree "$REV_A" "rev=$REV_A|repo=$REPO_ID|excl=old-pattern"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "stale marker forced a fetch" 1 "$(hf_calls)"
+expect_eq "marker rewritten" "$(expected_marker "$REV_A")" "$(marker_of "$REV_A")"
+expect_eq "current -> tree" "$REV_A" "$(current_target)"
+
+echo "--- 6) empty marker file: treated as incomplete, NOT a script abort ---"
+# `read -r firstLine < empty` returns non-zero, which is fatal under `set -e`;
+# the marker read must survive a truncated marker.
+reset
+seed_tree "$REV_A" EMPTY
+: > "$PROFILE_DIR/versions/$REV_A/$MARKER_NAME"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "empty marker forced a fetch" 1 "$(hf_calls)"
+expect_eq "marker written after re-fetch" "$(expected_marker "$REV_A")" "$(marker_of "$REV_A")"
+
+echo "--- 7) prune: a NEWER partial must never evict an OLDER complete tree ---"
+# versionsToKeep=2 => one older tree survives a flip. Seed a complete REV_A
+# (older mtime, live) and a markerless REV_B (newer mtime). The partial must
+# be removed outright; REV_A must survive as rollback material.
+reset
+write_intent "$PROFILE" "$REV_C"
+seed_tree "$REV_A" "$(expected_marker "$REV_A")" "2020-01-01 00:00:00"
+seed_tree "$REV_B" EMPTY "2030-01-01 00:00:00"
+ln -sfn "$PROFILE_DIR/versions/$REV_A" "$PROFILE_DIR/current"
+run_script
+expect_eq "exit code" 0 "$RC"
+if [ ! -d "$PROFILE_DIR/versions/$REV_B" ]; then
+  ok "newer partial tree removed"
+else
+  fail "the newer partial tree survived the prune"
+fi
+if [ -d "$PROFILE_DIR/versions/$REV_A" ]; then
+  ok "older COMPLETE tree kept as rollback material"
+else
+  fail "the older complete tree was evicted by the newer partial"
+fi
+expect_eq "current -> newest intent" "$REV_C" "$(current_target)"
+expect_eq "metric state" "complete" "$(metric_state)"
+
+echo "--- 8) intent names a different profile: refuse, fetch nothing ---"
+reset
+write_intent "flash-next" "$REV_A"
+run_script
+expect_eq "exit code" 1 "$RC"
+expect_eq "no fetch" 0 "$(hf_calls)"
+if grep -qF 'refusing' "$WORK/err"; then
+  ok "stderr explains the refusal"
+else
+  fail "stderr lacks the refusal"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 9) empty revision in the intent: refuse, fetch nothing ---"
+reset
+write_intent "$PROFILE" ""
+run_script
+expect_eq "exit code" 1 "$RC"
+expect_eq "no fetch" 0 "$(hf_calls)"
+
+echo "--- 10) fetch failure: non-zero exit, no marker, no flip, metric failed ---"
+reset
+touch "$WORK/hf_fail"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a failed fetch exited 0"; else ok "failed fetch exits non-zero (rc=$RC)"; fi
+expect_eq "no marker on a failed fetch" "<absent>" "$(marker_of "$REV_A")"
+expect_eq "no flip on a failed fetch" "<none>" "$(current_target)"
+expect_eq "metric state" "failed" "$(metric_state)"
+
+echo "--- 11) restart failure: non-zero exit, metric failed, flip already safe ---"
+reset
+touch "$WORK/restart_fail"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a failed restart exited 0"; else ok "failed restart exits non-zero (rc=$RC)"; fi
+expect_eq "flip happened (the tree is on disk)" "$REV_A" "$(current_target)"
+expect_eq "metric reports failed, not complete" "failed" "$(metric_state)"
+expect_eq "marker written (fetch itself succeeded)" "$(expected_marker "$REV_A")" "$(marker_of "$REV_A")"
+
+echo "--- 12) intent moves mid-run: requeue, exit non-zero, metric pending ---"
+reset
+printf '%s\n%s\n' "$PROFILE" "$REV_B" > "$WORK/intent_move"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a mid-run intent change exited 0"; else ok "mid-run intent change exits non-zero (rc=$RC)"; fi
+expect_eq "current -> the revision that was fetched" "$REV_A" "$(current_target)"
+expect_eq "metric state" "pending" "$(metric_state)"
+if grep -qF 'requeueing' "$WORK/err"; then
+  ok "stderr explains the requeue"
+else
+  fail "stderr lacks the requeue explanation"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 13) unreadable intent: exit 1, nothing touched ---"
+reset
+rm -f "$INTENT"
+run_script
+expect_eq "exit code" 1 "$RC"
+expect_eq "no fetch" 0 "$(hf_calls)"
+expect_eq "no restart" 0 "$(restart_calls)"
+
+echo
+if [ -f "$WORK/error.log" ]; then
+  fail "unexpected stub calls somewhere in the run"
+  sed 's/^/    /' "$WORK/error.log"
+fi
+
+if [ $status -eq 0 ]; then echo "ALL PASS"; else echo "FAILURES PRESENT"; fi
+exit $status

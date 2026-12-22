@@ -32,5 +32,7 @@ jobs:
         run: bash tests/test-unit-invariance.sh
       - name: Pull-script suite
         run: bash tests/test-pull-script.sh
+      - name: Weights-script suite
+        run: bash tests/test-weights-script.sh
       - name: Systemd verification gate
         run: bash scripts/verify-units.sh

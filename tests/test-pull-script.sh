@@ -226,13 +226,46 @@ STUB
 
 cat > "$STUB/systemctl" <<'STUB'
 #!/usr/bin/env bash
-# Record argv BOUNDARIES, not a joined string: `try-restart --no-block
-# crucible.service` (three argv) and a bogus single-argument form must not
-# look identical in the log.
+# Mutating verbs are logged with argv BOUNDARIES (not a joined string: `try-
+# restart --no-block crucible.service` and a bogus single-argument form must
+# not look identical). Read-only probes (is-active/show) are answered from
+# scenario state and NOT logged as calls — they are part of the hand-off
+# verification, not the restart request itself.
+case "$1" in
+  is-active)
+    # Default: the role unit is running. $WORK/role_down models a boot where
+    # it is still queued behind this unit.
+    [ -f "$WORK/role_down" ] && exit 1
+    exit 0 ;;
+  show)
+    prop=""
+    for _a in "$@"; do case "$_a" in --property=*) prop="${_a#--property=}";; esac; done
+    case "$prop" in
+      ActiveState)
+        if [ -f "$WORK/role_failed" ]; then echo failed
+        elif [ -f "$WORK/role_down" ]; then echo inactive
+        else echo active; fi ;;
+      ExecMainStartTimestamp)
+        # The timestamp must CHANGE when a restart is issued, or the script's
+        # verification cannot tell the new instance from the old one still
+        # draining. The stub bumps a counter on every try-restart.
+        echo "ts-$(cat "$WORK/restart_count" 2>/dev/null || echo 0)" ;;
+      *) echo "" ;;
+    esac
+    exit 0 ;;
+esac
 printf 'systemctl' >> "$CALLS_SYSTEMCTL"
 for _a in "$@"; do printf ' [%s]' "$_a" >> "$CALLS_SYSTEMCTL"; done
 printf '\n' >> "$CALLS_SYSTEMCTL"
-exit 0
+case "$1" in
+  try-restart)
+    echo $(( $(cat "$WORK/restart_count" 2>/dev/null || echo 0) + 1 )) > "$WORK/restart_count"
+    [ -f "$WORK/restart_fail" ] && exit 1
+    exit 0 ;;
+  *)
+    printf 'unexpected systemctl call: %s\n' "$*" >> "$WORK/error.log"
+    exit 1 ;;
+esac
 STUB
 
 # Pass-through: drop the "-u USER --" prefix and run the rest, so the rootless
@@ -265,6 +298,7 @@ reset() {
   : > "$CALLS"; : > "$CALLS_SYSTEMCTL"; rm -f "$WORK/error.log"
   # Every scenario state file must be wiped, or one case leaks into the next.
   rm -f "$WORK/pull_fail" "$WORK/pull_attempts" "$WORK/digests_out"
+  rm -f "$WORK/role_down" "$WORK/role_failed" "$WORK/restart_fail" "$WORK/restart_count"
   rm -rf "$LOCALDIR" "$IDSDIR" "$STATE"
   mkdir -p "$LOCALDIR" "$IDSDIR" "$STATE"
 }
@@ -447,6 +481,48 @@ expect_eq "exit code" 0 "$RC"
 expect_eq "pull attempts" 3 "$(grep -c '^podman pull ' "$CALLS")"
 expect_eq "sleeps between attempts" 2 "$(grep -c '^sleep 15$' "$CALLS")"
 expect_eq "restart issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+
+echo "--- 9) restart job fails after enqueue: marker stays pending, exit 1 ---"
+# The hand-off marker may not say `completed` until the units are confirmed
+# running the new instance. A failed unit must leave `pending:` so the next
+# pull run re-issues the restart instead of skipping on an id match.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$LOCAL_IMAGE")"
+# A pending marker is what forces the restart path when the tag is already
+# current — and it is what must SURVIVE a failed restart.
+printf 'pending:%s\n' "$PINNED_ID" > "$STATE/published-image-id"
+touch "$WORK/role_failed"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "exit code" 1 "$RC"
+expect_eq "marker still pending" "pending:$PINNED_ID" "$(marker_content)"
+expect_eq "restart was issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+if grep -qF 'hand-off left pending' "$WORK/err"; then
+  ok "stderr explains the pending hand-off"
+else
+  fail "stderr lacks the pending explanation"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 10) boot: role unit not running yet: no wait, marker completed ---"
+# On a boot the role unit is queued behind this one; try-restart is a no-op
+# for it and waiting would deadlock the switch transaction. The hand-off is
+# complete as soon as the tag is published.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$LOCAL_IMAGE")"
+# A completed marker with a current tag would skip the whole publish/restart
+# block (case 6). To reach the restart path on a boot, the marker must say
+# pending: — the previous hand-off never confirmed.
+printf 'pending:%s\n' "$PINNED_ID" > "$STATE/published-image-id"
+touch "$WORK/role_down"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "exit code" 0 "$RC"
+expect_eq "marker completed" "$PINNED_ID" "$(marker_content)"
+expect_eq "restart issued once" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
 
 echo "--- the rootless drop targets the declared service user ---"
 if [ "$(stub_calls "runuser")" -ge 1 ]; then
