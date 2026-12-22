@@ -283,12 +283,19 @@ check_image() {
 }
 
 check_profiles() {
-  local name repo rev live
+  local name repo rev live listing
   if [ ! -f "$PROFILES" ]; then
     die "missing $PROFILES"
   fi
   jq -e 'type == "object"' "$PROFILES" > /dev/null \
     || die "$PROFILES is not a JSON object"
+
+  # Materialise the listing BEFORE the loop: a process substitution would
+  # swallow jq's exit status, so a catalog jq cannot fully read (a non-object
+  # entry, a field of the wrong type) would iterate zero rows and --check
+  # would report "every pin verified". Any jq failure is a tooling error.
+  listing="$(jq -r 'to_entries[] | [.key, (.value.repo // ""), (.value.revision // "")] | @tsv' "$PROFILES")" \
+    || die "could not read the catalog entries from $PROFILES"
 
   while IFS=$'\t' read -r name repo rev; do
     [ -n "$name" ] || continue
@@ -334,7 +341,7 @@ check_profiles() {
         CHECK_FAILED=1
       fi
     fi
-  done < <(jq -r 'to_entries[] | [.key, .value.repo, .value.revision] | @tsv' "$PROFILES")
+  done <<< "$listing"
   return 0
 }
 
