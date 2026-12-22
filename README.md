@@ -96,20 +96,20 @@ read. Revisions are as shipped in this repo:
 | `qwen4` | `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq@dcb026fade48763e2fa70eb56e6fb477589dee81` † | ~31 GB | Apache-2.0 |
 | `qwen4-4.5` | `ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw@c563230fb973fe105520c9b9fcbef5a521e36611` † | ~39 GB | Apache-2.0 |
 | `qwen4-5.05` | `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw@713a5ea2d242bcf4aa33e612f6c4de72129c4ab2` † | ~46 GB | Apache-2.0 |
-| `flash-next` | `turboderp/Qwen3.8-Flash-Next-exl3@4.05bpw_h6_ng6` | ~110 GB | Qwen Community License 1.0 |
-| `flash-next-96g` | `turboderp/Qwen3.8-Flash-Next-exl3@3.05bpw_h5_ng5` | ~90 GB | Qwen Community License 1.0 |
-| `flash-next-4.18` | `turboderp/Qwen3.8-Flash-Next-exl3@4.18bpw_h6_ng8` | ~125 GB | Qwen Community License 1.0 |
+| `flash-next` | `turboderp/Qwen3.8-Flash-Next-exl3@55a732e0c4c3d4614bc42b68493bb930d9b02c0a` † | ~110 GB | Qwen Community License 1.0 |
+| `flash-next-96g` | `turboderp/Qwen3.8-Flash-Next-exl3@69e33439ae950f17bcbe95c98f117d80f759ab6d` † | ~90 GB | Qwen Community License 1.0 |
+| `flash-next-4.18` | `turboderp/Qwen3.8-Flash-Next-exl3@9796a106f998afbeb1cfd9adca0cdf057c7eae00` † | ~125 GB | Qwen Community License 1.0 |
 | `inkling2` | `r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3@53d55f05b1cb6988e24f55326eae47a2928703f8` † | ~16 GB | Apache-2.0 |
-| `inkling2-5.10` | `turboderp/Inkling-2-Mini-exl3@sc_5.10bpw` | ~20 GB | Apache-2.0 |
-| `glm5` | `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` | ~109 GB | MIT |
+| `inkling2-5.10` | `turboderp/Inkling-2-Mini-exl3@c5096665f698357a69c2b0eedf4ad090ce08ad7a` † | ~20 GB | Apache-2.0 |
+| `glm5` | `turboderp/GLM-5.3-Flash-exl3@24781209f2862a939cc21e01d256c943bd1a58a3` † | ~109 GB | MIT |
 | `glm5-91g` | `tekosML/GLM-5.3-Flash-EXL3-91GB@fccd22498300804272b6eb7df8e3d4b0b4d4ee67` † | ~98 GB | MIT |
 | `deepseek` | `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw@4c50e518102133f3b071141087be2ba2f303ed09` † | ~321 GB total (189 GiB NVMe engram) | MIT |
-| `deepseek-1017` | `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68bpw` | ~327 GB total (189 GiB NVMe ngram) | MIT |
+| `deepseek-1017` | `turboderp/DeepSeek-V4.1-Flash-1017-exl3@4a72d55980fd56672eec4f9aabdff239fc961a29` † | ~327 GB total (189 GiB NVMe ngram) | MIT |
 
-† Upstream's catalog floats these entries on `main`. This repo pins each to
-the full commit sha captured at implementation time (Hugging Face API), and
-`scripts/bump-crucible.sh` refreshes them. The remaining entries keep the
-branch/tag refs upstream itself uses.
+† Upstream's catalog floats these entries on `main` (or on a moving tag).
+This repo pins each to the full commit sha captured at pin time (Hugging Face
+API / `git ls-remote`), and `scripts/bump-crucible.sh` refreshes them. Every
+catalog entry is a sha; `--check` verifies each against the revision endpoint.
 
 Per-profile `environment` and `serveArgs` defaults follow upstream's measured
 lines and are **family-aware, not global**: the PLE/on-disk-n-gram flags go
@@ -188,14 +188,27 @@ skipped.
   run-time state read from the intent file — because switch-to-configuration
   restarts any unit whose text changed. A profile switch legitimately rewrites
   it; a revision bump is a non-event.
+- A finished download writes a **completion marker** inside its version tree:
+  `rev=<revision>|repo=<repo>|excl=<exclusions>`. A tree counts as rollback
+  material only when its marker matches the intent exactly. A matching marker
+  with `current` pointing elsewhere — a rollback, or a crash between the
+  marker write and the symlink flip — **re-points and restarts without
+  re-fetching**; the old code called that state "complete" and exited, which
+  made rollback a permanent no-op. A missing, empty, or stale marker means
+  the tree is a partial: the fetch re-verifies it (resuming from existing
+  files) and the marker is written only after the download succeeds.
 
 ### Prune policy (`download.versionsToKeep`)
 
 - **Before each fetch**, delete unprotected version dirs — everything except
-  the live `current` target and the revision being staged — oldest first,
-  until at most `versionsToKeep - 1` older trees remain besides those two.
-  Pruning before the fetch bounds mid-transfer usage at the current retention
-  setting plus the staged tree, whatever a higher previous setting left behind.
+  the live `current` target and the revision being staged. **Trees without a
+  completion marker are removed outright and never counted**: ranking them by
+  mtime would let a newer partial evict an older complete tree, stranding a
+  failed switch with no way back. Marked trees are then deleted oldest first,
+  until at most `versionsToKeep - 1` older trees remain besides the two
+  protected ones. Pruning before the fetch bounds mid-transfer usage at the
+  current retention setting plus the staged tree, whatever a higher previous
+  setting left behind.
 - **After the symlink flip and a verified restart**, prune again, protecting
   only the live tree. That is what enforces retention for
   `versionsToKeep = 1`, and doing it after the restart is what keeps the old
@@ -320,16 +333,19 @@ scripts/bump-crucible.sh --set-profile <name> --repo <owner/repo> [--rev <ref>]
 
 ## 10. Testing
 
-Five files under `tests/` — four runnable suites and the Nix render harness
-they share. **None requires a GPU**: the Nix tests are render-and-grep and the
-pull-script test is stub-driven, the same discipline halogen's suite uses.
+Seven files under `tests/` — five runnable suites, the halogen fixture stub,
+and the Nix render harness they share. **None requires a GPU**: the Nix tests
+are render-and-grep and the script suites are stub-driven, the same
+discipline halogen's suite uses.
 
 | File | What it pins |
 |---|---|
-| `tests/test-eval-errors.sh` | The eval-time assertions, positively and negatively: unknown and unset `modelProfile` (with the available-profiles listing), non-loopback bind without `apiKeyFile`, rootless user without a declared uid, empty `download.revision`, `versionsToKeep = 0`, plus the positive controls and the halogen mutual exclusion. |
+| `tests/test-eval-errors.sh` | The eval-time assertions, positively and negatively: unknown and unset `modelProfile` (with the available-profiles listing), non-loopback bind without `apiKeyFile`, rootless user without a declared uid, empty `download.revision`, `versionsToKeep = 0`, plus the positive controls and the halogen mutual exclusion (against the real sibling repo when present, else `tests/fixtures/halogen-stub.nix`, so the case runs in CI instead of skipping). |
 | `tests/test-profile-catalog.sh` | The additive catalog semantics: the default catalog evaluates with all 13 built-ins; a host-added family keeps every built-in; overriding a built-in field preserves its `repo`/`exclude`/`environment`/`serveArgs`; overriding one `environment` key keeps its siblings; an unknown `modelProfile` lists the built-ins plus host additions; a host-added `modelProfile` evaluates. |
 | `tests/test-unit-invariance.sh` | The generated unit text: the crash-safe stop path (`ExecStop` `-`-prefixed with the `-t 130` drain, `ExecStopPost` backstop, `TimeoutStopSec` above the drain), `--replace`, the container contract, no `--network=host`, the loopback publish, rootless `HOME`/`XDG_RUNTIME_DIR`/`User=`, byte-invariance of every unit across revision bumps, the intent file's two lines and the path unit's wiring, the sync unit's root/`[Unit]` `StartLimit*`/no-`RemainAfterExit` shape, the retention numbers baked into the script, the unversioned render's blocking `ExecStartPre` fetch, the profile switch legitimately rewriting the weights unit, and the digest confined to the pull unit. |
-| `tests/test-pull-script.sh` | Executes the real rendered pull script against stub `podman`/`systemctl`/`runuser`: the happy path, the manifest-digest offline fallback succeeding on a manifest match and **refusing** a config id, the bare-tag fallback warning, two of the hand-off marker's three states (completed and pending; the absent-marker branch is not separately pinned), in-script retries, and the privilege drop targeting the declared service user. Every absolute store path it stubs is first proved to exist and be executable. |
+| `tests/test-pull-script.sh` | Executes the real rendered pull script against stub `podman`/`systemctl`/`runuser`: the happy path, the manifest-digest offline fallback succeeding on a manifest match and **refusing** a config id, the bare-tag fallback warning, two of the hand-off marker's three states (completed and pending; the absent-marker branch is not separately pinned), in-script retries, the privilege drop targeting the declared service user, and the hand-off verification: a restart that fails after enqueue leaves the marker `pending:` and exits 1, while a boot with the role unit still queued completes without waiting. Every absolute store path it stubs is first proved to exist and be executable. |
+| `tests/test-weights-script.sh` | Executes the real rendered weights sync script against stub `hf`/`systemctl`: the first-fetch happy path (argv, marker grammar, flip, restart, metric), the no-op re-run, **rollback to an older complete tree re-points and restarts without re-fetching**, the crash-between-marker-and-flip case finishing the flip without re-fetching, stale and empty markers forcing a re-fetch instead of aborting, a **newer markerless partial never evicting an older complete tree**, profile-mismatch and empty-revision refusals, fetch and restart failures publishing `failed` (never `complete`), and a mid-run intent change requeueing with `pending`. |
+| `tests/fixtures/halogen-stub.nix` | The minimal halogen option surface (`services.halogenFlash.enable`, `.modelsDir`) used when the sibling `halogen-flash-flake` checkout is absent, so the mutual-exclusion case has teeth in CI. Declares nothing the module does not actually read. |
 | `tests/unit-invariance.nix` | The render harness: evaluates the module for a configuration and dumps every generated unit as `KEY=value` text for the shell suites to grep. Not a suite itself. |
 
 ### The systemd verification gate
@@ -349,7 +365,7 @@ and the pinned systemd. Run it directly:
 bash scripts/verify-units.sh
 ```
 
-CI (`.github/workflows/ci.yml`) runs all four suites plus the gate on every
+CI (`.github/workflows/ci.yml`) runs all five suites plus the gate on every
 pull request and push to `main`, as shell steps rather than flake `checks`:
 the suites resolve `<nixpkgs>` and build with it in the shell, and hermetic
 sandbox builds would need nested Nix.
@@ -377,7 +393,7 @@ Not implemented here, deliberately:
   `halogen-current` to Crucible's model id, swap the health-gate check, and do
   the GTT mutual-exclusion rollout.
 - **Scheduled bump CI**: this repo does ship a test workflow
-  (`.github/workflows/ci.yml` — the four suites and the verification gate on
+  (`.github/workflows/ci.yml` — the five suites and the verification gate on
   every pull request and push to `main`, see [Testing](#10-testing)), but not
   a scheduled bump workflow like halogen-flash-flake's
   `.github/workflows/bump-image.yml`, which opens a PR when upstream moves.

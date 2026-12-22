@@ -102,20 +102,20 @@ needs one source that the module and the bump tooling both read:
 | `qwen4` | `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq@main` † | ~31 GB | Qwen4-35B-A3B; Apache-2.0. |
 | `qwen4-4.5` | `ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw@main` † | ~39 GB | Same family, other quant. |
 | `qwen4-5.05` | `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw@main` † | ~46 GB | Same family, other quant. |
-| `flash-next` | `turboderp/Qwen3.8-Flash-Next-exl3@4.05bpw_h6_ng6` | ~110 GB | Qwen3.8-Flash-Next; Qwen Community License 1.0. |
-| `flash-next-96g` | `turboderp/Qwen3.8-Flash-Next-exl3@3.05bpw_h5_ng5` | ~90 GB | Same family, other quant. |
-| `flash-next-4.18` | `turboderp/Qwen3.8-Flash-Next-exl3@4.18bpw_h6_ng8` | ~125 GB | Same family, other quant. |
+| `flash-next` | `turboderp/Qwen3.8-Flash-Next-exl3@55a732e0c4c3d4614bc42b68493bb930d9b02c0a` † | ~110 GB | Qwen3.8-Flash-Next; Qwen Community License 1.0. |
+| `flash-next-96g` | `turboderp/Qwen3.8-Flash-Next-exl3@69e33439ae950f17bcbe95c98f117d80f759ab6d` † | ~90 GB | Same family, other quant. |
+| `flash-next-4.18` | `turboderp/Qwen3.8-Flash-Next-exl3@9796a106f998afbeb1cfd9adca0cdf057c7eae00` † | ~125 GB | Same family, other quant. |
 | `inkling2` | `r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3@main` † | ~16 GB | Inkling-2-Mini; Apache-2.0. |
-| `inkling2-5.10` | `turboderp/Inkling-2-Mini-exl3@sc_5.10bpw` | ~20 GB | Same family, other quant. |
-| `glm5` | `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` | ~109 GB | GLM-5.3-Flash; MIT. |
+| `inkling2-5.10` | `turboderp/Inkling-2-Mini-exl3@c5096665f698357a69c2b0eedf4ad090ce08ad7a` † | ~20 GB | Same family, other quant. |
+| `glm5` | `turboderp/GLM-5.3-Flash-exl3@24781209f2862a939cc21e01d256c943bd1a58a3` † | ~109 GB | GLM-5.3-Flash; MIT. |
 | `glm5-91g` | `tekosML/GLM-5.3-Flash-EXL3-91GB@main` † | ~98 GB | Same family, other pack. |
 | `deepseek` | `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw@main` † | ~321 GB total (189 GiB NVMe engram) | Needs NVMe expert streaming; documented as a larger host commitment. |
-| `deepseek-1017` | `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68bpw` | ~327 GB total (189 GiB NVMe ngram) | Same family, other pack. |
+| `deepseek-1017` | `turboderp/DeepSeek-V4.1-Flash-1017-exl3@4a72d55980fd56672eec4f9aabdff239fc961a29` † | ~327 GB total (189 GiB NVMe ngram) | Same family, other pack. |
 
-† Upstream's catalog floats these entries on `main`. `profiles.json` pins each
-to the full commit sha captured at implementation time (Hugging Face API /
-`git ls-remote`), and `scripts/bump-crucible.sh` refreshes them — consistent
-with success criterion 3.
+† Upstream's catalog floats these entries on `main` (or on a moving tag).
+`profiles.json` pins each to the full commit sha captured at pin time (Hugging
+Face API / `git ls-remote`), and `scripts/bump-crucible.sh` refreshes them —
+consistent with success criterion 3. Every catalog entry is a sha.
 
 Per-profile `environment` and `serveArgs` defaults follow upstream's measured
 lines **but are family-aware**, not global:
@@ -166,8 +166,9 @@ Carried over from halogen's proven design, with crucible-specific additions
 - The sync unit prunes displaced versions **before** fetching (bounding
   mid-transfer usage at the current retention setting plus the staged tree,
   whatever a higher previous setting left behind), fetches the pinned
-  revision (idempotent, resumable `hf download`), flips `current`, prunes
-  again, and only then restarts the server units. It always runs as root, regardless of
+  revision (idempotent, resumable `hf download`), flips `current`, restarts
+  the server units, verifies the restart, and only then prunes again. It
+  always runs as root, regardless of
   `user`: it restarts the role units via `systemctl try-restart`, which a
   non-root user cannot do (llm01 sets `user = "ollama"`). Bounded retries
   mirror halogen: `Restart = on-failure`, `RestartSec = 60`,
@@ -178,6 +179,13 @@ Carried over from halogen's proven design, with crucible-specific additions
   at run time; a profile switch legitimately rewrites it), because
   switch-to-configuration restarts any unit whose text changed — a test pins
   this (halogen's incident).
+- A finished download writes a completion marker inside its version tree:
+  `rev=<revision>|repo=<repo>|excl=<exclusions>`. A tree is rollback
+  material only when its marker matches the intent exactly; a matching
+  marker with `current` elsewhere (rollback, or a crash between the marker
+  write and the flip) re-points and restarts without re-fetching. A missing,
+  empty, or stale marker means partial: the fetch re-verifies (resuming)
+  and the marker is written only after the download succeeds.
 - The intent file carries the profile name and the revision, two lines,
   profile first. A stale unit definition triggered against a different
   profile's intent refuses and defers to the reloaded unit. This guard is
@@ -186,14 +194,20 @@ Carried over from halogen's proven design, with crucible-specific additions
 ### Prune policy (`download.versionsToKeep`)
 
 - Before each fetch, delete unprotected version dirs — everything except the
-  live `current` target and the revision being staged — oldest first, until
-  at most `versionsToKeep - 1` older trees remain besides those two. Pruning
+  live `current` target and the revision being staged. Trees without a
+  matching completion marker are removed outright and never counted: ranking
+  them by mtime would let a newer partial evict an older complete tree and
+  strand a failed switch with no way back. Marked trees are then deleted
+  oldest first, until at most `versionsToKeep - 1` older trees remain
+  besides the two protected ones. Pruning
   before the fetch is halogen's order, for disk-space safety: mid-transfer
   usage is bounded at the current retention setting plus the staged tree,
   whatever a higher previous setting left behind.
-- After the symlink flip, prune again, so retention is enforced even for
-  `versionsToKeep = 1` — a pre-fetch prune can never remove the tree that is
-  still live.
+- After the symlink flip and a verified restart, prune again, so retention
+  is enforced even for `versionsToKeep = 1` — a pre-fetch prune can never
+  remove the tree that is still live, and pruning after the verified restart
+  keeps the old tree available as rollback material while the switch is
+  still unproven.
 - Protection is the symlink target only — no `podman inspect` of the running
   container. The bind mount pins the inode it was created from, so in steady
   state the running server is bound to the live target, and pruning never
@@ -359,7 +373,13 @@ crucible-strix-halo-flake/
 │                         # patches Nix literals in place — different tooling)
 └── tests/
     ├── test-unit-invariance.sh   # ExecStop/ExecStopPost/constant-ExecStart pins
-    ├── test-pull-script.sh       # stub-driven pull behavior (digest fallback)
+    ├── test-pull-script.sh       # stub-driven pull behavior (digest fallback,
+    │                              #   hand-off marker verification)
+    ├── test-weights-script.sh    # stub-driven sync behavior (marker grammar,
+    │                              #   rollback re-point, partial-vs-complete prune)
+    ├── fixtures/halogen-stub.nix # minimal halogen option surface for the
+    │                              #   mutual-exclusion case when the sibling repo
+    │                              #   is absent (CI)
     └── unit-invariance.nix
 ```
 
@@ -374,12 +394,23 @@ crucible-strix-halo-flake/
   digest-pinned pull fallback; `versionsToKeep` pruning script text.
 - `tests/test-pull-script.sh`: stub-driven behavioral test of the pull unit —
   the digest-pinned fallback succeeds on a **manifest**-digest match and fails
-  otherwise, and the bare-tag fallback warns (halogen's `{{.Id}}` confusion
-  is the regression this pins).
+  otherwise, the bare-tag fallback warns (halogen's `{{.Id}}` confusion
+  is the regression this pins), and the hand-off marker may not say
+  `completed` until the restarted units are confirmed running the new
+  instance (a failed restart leaves `pending:` and exits non-zero).
+- `tests/test-weights-script.sh`: stub-driven behavioral test of the sync
+  unit — completion-marker grammar (`rev|repo|excl`), rollback and
+  crash-before-flip re-pointing **without** re-fetch, stale/empty markers
+  forcing a re-verify instead of aborting, a newer markerless partial never
+  evicting an older complete tree, profile/revision refusals, and failed
+  fetch/restart publishing `failed` rather than `complete`.
 - Eval-time assertions tested positively (both enabled → error; non-loopback
-  bind without key file → error; rootless user without a uid → error).
+  bind without key file → error; rootless user without a uid → error). The
+  halogen mutual-exclusion case runs against the real sibling repo when
+  present and against `tests/fixtures/halogen-stub.nix` otherwise, so it is
+  never skipped in CI.
 - No GPU is required for any test; the Nix tests are render-and-grep and the
-  pull-script test is stub-driven, the same discipline halogen's suite uses.
+  script tests are stub-driven, the same discipline halogen's suite uses.
 
 ## Follow-up (out of scope, noted)
 
