@@ -92,7 +92,14 @@ let
         services.crucible.modelsBaseDir = "/var/lib/crucible-models";
         services.crucible.modelProfile = "flash-next";
       }
-    ] ++ lib.optionals (user != "root") [{ users.users.ollama.uid = 27002; }];
+    ] ++ lib.optionals (user != "root") [{
+      users.groups.${user} = { };
+      users.users.${user} = {
+        isSystemUser = true;
+        uid = 27002;
+        group = user;
+      };
+    }];
   };
   units = lib.filterAttrs (n: _: lib.hasPrefix "crucible" n) eval.config.systemd.units;
 in
@@ -101,17 +108,21 @@ NIXEOF
   sed -e "s|@REPO@|$REPO|g" -e "s|@USER@|$user|g" "$expr_file" > "$expr_file.tmp"
   mv "$expr_file.tmp" "$expr_file"
   nix eval --impure --raw --file "$expr_file" > "$WORK/units-$user.json"
-  # Teeth guard: 0 rendered units means verify would run on an empty glob
-  # and the gate would pass vacuously. A unit that renders empty is just
-  # as bad — both are failures, not skips.
-  local n unit
-  n="$(jq -r 'keys[]' "$WORK/units-$user.json" | wc -l)"
-  if [ "$n" -lt 1 ]; then
-    echo "gate FAILED: render for $user produced 0 units; the gate would verify nothing" >&2
+  # Teeth guard: the contract is exactly four rendered units per user
+  # (role service, weights path + service, pull service). A vacuous render,
+  # a missing unit, or an unexpected extra unit is a failure, not a skip —
+  # verify must judge the full intended unit set.
+  local expected actual unit
+  expected="$(printf '%s\n' crucible-pull.service crucible-weights.path crucible-weights.service crucible.service | sort)"
+  actual="$(jq -r 'keys[]' "$WORK/units-$user.json" | sort)"
+  if [ "$actual" != "$expected" ]; then
+    echo "gate FAILED: render for $user unit set mismatch" >&2
+    echo "  expected: $(printf '%s' "$expected" | tr '\n' ' ')" >&2
+    echo "  actual:   $(printf '%s' "$actual" | tr '\n' ' ')" >&2
     return 1
   fi
-  echo "render $user: $n units"
-  for unit in $(jq -r 'keys[]' "$WORK/units-$user.json"); do
+  echo "render $user: 4 units"
+  for unit in $actual; do
     jq -r --arg u "$unit" '.[$u]' "$WORK/units-$user.json" > "$OUT/$user-$unit"
     if [ ! -s "$OUT/$user-$unit" ]; then
       echo "gate FAILED: unit $user/$unit rendered empty" >&2

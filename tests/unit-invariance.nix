@@ -19,6 +19,10 @@
   versionsToKeep ? 2,
   metricsDir ? "",
   bind ? null,
+  apiKeyFile ? null,
+  extraRunArgs ? [ ],
+  exclude ? [ ],
+  modelsBaseDir ? "/var/lib/crucible-models",
 }:
 let
   lib = import (toString <nixpkgs> + "/lib");
@@ -30,25 +34,36 @@ let
       {
         services.crucible = {
           enable = true;
-          modelsBaseDir = "/var/lib/crucible-models";
+          modelsBaseDir = modelsBaseDir;
           modelProfile = profile;
           download = {
             enable = true;
             toVersionedDir = toVersioned;
             versionsToKeep = versionsToKeep;
-          } // (if rev != null then { revision = rev; } else { });
+          } // (if rev != null then { revision = rev; } else { }) // (
+            if exclude != [ ] then { inherit exclude; } else { }
+          );
           metricsTextfileDir = metricsDir;
         } // (if image != null then { inherit image; } else { }) // (
           if pull != null then { pull.enable = pull; } else { }
         ) // (if user != null then { inherit user; } else { }) // (
           if bind != null then { bindAddress = bind; } else { }
+        ) // (if apiKeyFile != null then { inherit apiKeyFile; } else { }) // (
+          if extraRunArgs != [ ] then { inherit extraRunArgs; } else { }
         );
       }
-      # A declared uid on purpose. With none, `config.users.users.<u>.uid` is
-      # null and the module renders XDG_RUNTIME_DIR=/run/user/ — root's
-      # directory, which rootless podman cannot use (halogen's null-uid
-      # lesson). Hosts pin a real id (llm01: 27002), so the harness does too.
-      (lib.optionalAttrs (user != null) { users.users.${user}.uid = 27002; })
+      # A complete valid rootless declaration on purpose: a bare
+      # `users.users.<u>.uid` fails pinned nixpkgs' "exactly one of
+      # isSystemUser/isNormalUser" assertion and renders an empty tmpfiles
+      # group. Hosts pin a real id (llm01: 27002), so the harness does too.
+      (lib.optionalAttrs (user != null) {
+        users.groups.${user} = { };
+        users.users.${user} = {
+          isSystemUser = true;
+          uid = 27002;
+          group = user;
+        };
+      })
     ];
   };
 

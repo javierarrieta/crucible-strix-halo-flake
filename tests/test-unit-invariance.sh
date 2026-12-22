@@ -9,7 +9,7 @@ REPO="$PWD"
 REV_A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 REV_B="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 IMG_A="ghcr.io/jaedync/crucible-strix-halo:v0.51.4@sha256:c746345b848183f8a91b930df84fc1c005318b6856db5e8c2cb6b14d619d5baa"
-IMG_B="ghcr.io/jaedync/crucible-strix-halo:v0.51.4@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+IMG_B="ghcr.io/jaedync/crucible-strix-halo:v0.51.4@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 
 status=0
 fail() { echo "FAIL: $*"; status=1; }
@@ -93,6 +93,32 @@ if printf '%s\n' "$LOC" | grep -q -- '-p localhost:'; then
 else
   ok "no localhost publish address"
 fi
+# Bracketed input is the same loopback address as bare ::1: it must pass the
+# loopback check (no key required) and still publish bracketed.
+VB="$(render "rev = \"$REV_A\"; bind = \"[::1]\"")"
+if [ -z "$VB" ]; then
+  fail "bracketed [::1] render failed (loopback check must accept it without a key)"
+else
+  printf '%s\n' "$VB" | grep -qE -- '-p "?\[::1\]:8790:8790' \
+    && ok "bracketed [::1] publishes as [::1]:8790:8790" || fail "bracketed [::1] publish wrong"
+  if printf '%s\n' "$VB" | grep -q -- '--api-key-file'; then
+    fail "bracketed [::1] must be loopback (no --api-key-file)"
+  else
+    ok "bracketed [::1] is loopback (no key mounted)"
+  fi
+fi
+# Any IPv6 address, not just ::1, must be bracketed in the publish spec.
+KEYFILE_HOST="/etc/crucible/host-keyfile"
+KEYFILE_CONTAINER="/run/crucible-api-key"
+V6R="$(render "rev = \"$REV_A\"; bind = \"fd00::1\"; apiKeyFile = \"$KEYFILE_HOST\"")"
+if [ -z "$V6R" ]; then
+  fail "routable IPv6 render with apiKeyFile failed"
+else
+  printf '%s\n' "$V6R" | grep -qE -- '-p "?\[fd00::1\]:8790:8790' \
+    && ok "routable IPv6 publishes as [fd00::1]:8790:8790" || fail "routable IPv6 publish wrong"
+  printf '%s\n' "$V6R" | grep -q -- "-v ${KEYFILE_HOST}:${KEYFILE_CONTAINER}:ro" \
+    && ok "routable IPv6 mounts the key file" || fail "routable IPv6 key mount missing"
+fi
 if printf '%s\n' "$R" | grep -q -- '--network=host\|--network host'; then
   fail "--network=host must never appear"
 else
@@ -104,6 +130,20 @@ printf '%s\n' "$R" | grep -q -- 'CRUCIBLE_ALLOWED_HOSTS=localhost,127.0.0.1,\[::
   && ok "allowed-hosts default emitted" || fail "allowed-hosts default missing"
 printf '%s\n' "$R" | grep -q -- '/models --host 0.0.0.0 --port 8790' \
   && ok "serve argv: pack path + --host 0.0.0.0 --port" || fail "serve argv wrong"
+# A `$` in an extraRunArg must be rendered as `$$` in ExecStart, or systemd
+# expands it as an environment variable before podman ever sees the argv.
+EXA="$(render "rev = \"$REV_A\"; extraRunArgs = [ \"a\$b\" ]")"
+if [ -z "$EXA" ]; then
+  fail "extraRunArgs render with \$ failed"
+else
+  printf '%s\n' "$EXA" | grep -qF -- '"a$$b"' \
+    && ok "extraRunArg \$ is doubled (\$\$) in ExecStart" || fail "extraRunArg \$ was not escaped for systemd"
+  if printf '%s\n' "$EXA" | grep -qF -- 'a$b'; then
+    fail "unescaped \$ appears in ExecStart (systemd would expand it)"
+  else
+    ok "no unescaped \$ in ExecStart"
+  fi
+fi
 
 # --- rootless rendering --------------------------------------------------------
 RL="$(render "rev = \"$REV_A\"; user = \"ollama\"")"
@@ -268,6 +308,19 @@ printf '%s\n' "$U" | grep -q 'CRUCIBLE_CFG_ExecStartPre=.*hf download .*--revisi
   && ok "unversioned: ExecStartPre fetches the pinned revision" || fail "unversioned ExecStartPre wrong"
 printf '%s\n' "$U" | grep -q -- "-v /var/lib/crucible-models/flash-next:/models:ro" \
   && ok "unversioned: mounts the profile dir directly" || fail "unversioned mount source wrong"
+# Special characters must go through sysdArg rather than a manually
+# single-quoted string: exclude globs and paths containing '%' render
+# systemd-safe and never leak raw values into the command line.
+UEX="$(render "rev = \"$REV_A\"; toVersioned = false; exclude = [ \"*.safetensors\" ]")"
+printf '%s\n' "$UEX" | grep -qF -- '--exclude "*.safetensors"' \
+  && ok "unversioned: exclude glob is sysdArg quoted" || fail "unversioned exclude glob not sysdArg quoted"
+UPCT="$(render "rev = \"$REV_A\"; toVersioned = false; modelsBaseDir = \"/var/lib/crucible%models\"")"
+printf '%s\n' "$UPCT" | grep -qF -- '--local-dir "/var/lib/crucible%%models/flash-next"' \
+  && ok "unversioned: % in path is doubled for systemd" || fail "unversioned % in path not escaped"
+UPV="$(render "rev = \"$REV_A\"; modelsBaseDir = \"/var/lib/crucible%models\"")"
+printf '%s\n' "$UPV" | grep -qF -- 'CRUCIBLE_CFG_ExecStartPre=' \
+  && printf '%s\n' "$UPV" | grep -qF -- 'test -d "/var/lib/crucible%%models/flash-next/current"' \
+  && ok "versioned: test -d path is sysdArg escaped" || fail "versioned test -d path not sysdArg escaped"
 
 # 8. Profile switch legitimately rewrites the sync unit (different repo/dir).
 P="$(render "rev = \"$REV_A\"; profile = \"glm5\"")"
@@ -329,8 +382,8 @@ fi
 # under CRUCIBLE_PULL_UNIT_*.
 printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_UNIT_StartLimitBurst=10$' \
   && ok "pull StartLimitBurst=10 in [Unit]" || fail "pull StartLimitBurst wrong"
-printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_UNIT_StartLimitIntervalSec=600$' \
-  && ok "pull StartLimitIntervalSec=600 in [Unit]" || fail "pull StartLimitIntervalSec wrong"
+printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_UNIT_StartLimitIntervalSec=3600$' \
+  && ok "pull StartLimitIntervalSec=3600 in [Unit]" || fail "pull StartLimitIntervalSec wrong"
 printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_CFG_TimeoutStartSec=30min$' \
   && ok "pull TimeoutStartSec=30min" || fail "pull timeout wrong"
 printf '%s\n' "$PA" | grep -q '^CRUCIBLE_PULL_CFG_Restart=on-failure$' \

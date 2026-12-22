@@ -48,7 +48,12 @@ eval_case() {
              let r = builtins.tryEval (a ? message && (builtins.substring 0 16 a.message == \"services.crucibl\"));
              in if r.success && r.value then throw a.message else true);
       checked = builtins.all checkCrucibleAssertion ev.config.assertions;
-    in builtins.seq checked (builtins.seq ev.config.services.crucible.enable \"evaluated\")
+    # versionsToKeep=0 is a type error (ints.positive), not an assertion, so
+    # force the option itself; otherwise a passing assertion list would never
+    # evaluate it and the case would pass by not looking.
+    in builtins.seq checked
+         (builtins.seq ev.config.services.crucible.download.versionsToKeep
+           (builtins.seq ev.config.services.crucible.enable \"evaluated\"))
   "
   out="$(nix-instantiate --eval --strict --expr "$expr" 2>&1)"; rc=$?
   if [ "$expect" = ok ]; then
@@ -160,6 +165,10 @@ eval_case "::1 bind without key -> ok" ok "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
      bindAddress = "::1"; }' \
   "should-not-match"
+eval_case "[::1] bracketed bind without key -> ok" ok "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "[::1]"; }' \
+  "should-not-match"
 
 # --- rootless user without a uid ---------------------------------------------
 # The missing-user case must reach the module's documented diagnostic, not a
@@ -171,16 +180,100 @@ eval_case "non-root user without uid -> error" err "[]" \
      user = "ollama"; }' \
   "error: services\.crucible: user.*no declared uid"
 eval_case "non-root user with uid -> ok" ok \
-  '[ { users.users.ollama.uid = 27002; } ]' \
+  '[ { users.groups.ollama = { }; users.users.ollama = { isSystemUser = true; uid = 27002; group = "ollama"; }; } ]' \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
      user = "ollama"; }' \
   "should-not-match"
+
+# A complete README-style rootless declaration must not trip pinned nixpkgs'
+# own user assertions (exactly one of isSystemUser/isNormalUser, non-empty
+# group) when config.assertions is forced, and morphing tmpfiles must keep the
+# directory 0755 while fixing ownership without recursively chmodding to 0755.
+user_expr_file="$(mktemp)"
+cat > "$user_expr_file" <<'NIXEOF'
+let
+  mod = import @REPO@/nixos/module.nix;
+  ev = import <nixpkgs/nixos/lib/eval-config.nix> {
+    system = "x86_64-linux";
+    modules = [
+      mod
+      { system.stateVersion = "26.05"; }
+      {
+        users.groups.ollama = { };
+        users.users.ollama = {
+          isSystemUser = true;
+          uid = 27002;
+          group = "ollama";
+        };
+      }
+      {
+        services.crucible = {
+          enable = true;
+          modelsBaseDir = "/var/lib/crucible-models";
+          modelProfile = "flash-next";
+          user = "ollama";
+        };
+      }
+    ];
+  };
+  failedMessages = map (a:
+    if a.assertion then ""
+    else
+      let r = builtins.tryEval (builtins.toString (a.message or ""));
+      in if r.success then r.value else ""
+  ) ev.config.assertions;
+  userFailures = builtins.filter
+    (m: builtins.match ".*users\\.users\\.ollama.*" m != null)
+    failedMessages;
+  rules = ev.config.systemd.tmpfiles.rules;
+  zRules = builtins.filter (r: builtins.substring 0 2 r == "Z ") rules;
+  dRules = builtins.filter (r: builtins.substring 0 2 r == "d ") rules;
+in
+  {
+    userAssertions = if userFailures == [] then "clean" else builtins.toJSON userFailures;
+    inherit zRules dRules;
+  }
+NIXEOF
+sed -i "s|@REPO@|$REPO|g" "$user_expr_file"
+out="$(nix eval --impure --json --file "$user_expr_file" 2>&1)"; rc=$?
+rm -f "$user_expr_file"
+if [ $rc -eq 0 ] && printf '%s\n' "$out" | grep -q '"userAssertions":"clean"'; then
+  ok "valid rootless declaration emits no failed users.users.ollama assertions"
+else
+  fail "valid rootless declaration tripped a user assertion (rc=$rc):"
+  printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
+fi
+if [ $rc -eq 0 ] \
+  && printf '%s\n' "$out" | grep -qF '"Z /var/lib/crucible-models/flash-next - ollama ollama - -"' \
+  && printf '%s\n' "$out" | grep -qF '"d /var/lib/crucible-models/flash-next 0755 ollama ollama - -"' \
+  && ! printf '%s\n' "$out" | grep -qF '"Z /var/lib/crucible-models/flash-next 0755'; then
+  ok "tmpfiles Z fixes ownership without changing mode; d owns dir 0755"
+else
+  fail "tmpfiles rules wrong (rc=$rc):"
+  printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
+fi
 
 # --- revision, profile, retention --------------------------------------------
 eval_case "empty download.revision -> error" err "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
      download.revision = ""; }' \
   "revision"
+eval_case "download.revision with slash -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     download.revision = "feature/x"; }' \
+  "safe single path component"
+eval_case "download.revision '..' -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     download.revision = ".."; }' \
+  "safe single path component"
+eval_case "download.revision leading dot -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     download.revision = ".hidden"; }' \
+  "safe single path component"
+eval_case "simple tag download.revision -> ok" ok "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     download.revision = "v0.51.4_rc-1"; }' \
+  "should-not-match"
 eval_case "unknown modelProfile -> error listing profiles" err "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "nope"; }' \
   "flash-next|qwen4|available"

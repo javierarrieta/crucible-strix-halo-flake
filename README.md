@@ -18,7 +18,7 @@ resolve `<nixpkgs>` from this locked input and build derivations with it
 
 ## 2. Quick start
 
-Add the flake as an input and import the module:
+Add the flake as an input and pass its module to your host's module list:
 
 ```nix
 # flake.nix
@@ -27,16 +27,32 @@ inputs.crucible = {
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
-# configuration.nix
-imports = [ crucible.nixosModules.default ];
+outputs = { nixpkgs, crucible, ... }: {
+  nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+    system = "x86_64-linux";
+    modules = [
+      ./configuration.nix
+      crucible.nixosModules.default
+    ];
+  };
+};
 ```
 
-Then declare the service:
+Then declare the service — and, for rootless mode, a complete NixOS user and
+group:
 
 ```nix
+users.groups.ollama = { };
+
+users.users.ollama = {
+  isSystemUser = true;
+  uid = 27002;
+  group = "ollama";
+};
+
 services.crucible = {
   enable = true;
-  user = "ollama";          # rootless podman; declare users.users.ollama.uid
+  user = "ollama";
   modelsBaseDir = "/var/lib/crucible-models";
   modelProfile = "flash-next";
 };
@@ -53,35 +69,39 @@ first weight load plus the engine load (minutes), not to the transfer.
 With a non-root `user`, the module also handles what rootless podman needs:
 linger, subuid/subgid ranges, the setuid `newuidmap`/`newgidmap` wrappers,
 `$HOME` (`podmanHome`) and `XDG_RUNTIME_DIR`, and ownership of the weights
-directories (tmpfiles). You still supply the user, its declared `uid`, and
-device-group access for `/dev/kfd` and `/dev/dri`.
+directories (tmpfiles preserve existing modes while fixing ownership). You
+still supply a valid NixOS user declaration — exactly one of
+`isSystemUser`/`isNormalUser`, a `uid`, and a non-empty `group` with the
+group declared, as in the snippet above — plus device-group access for
+`/dev/kfd` and `/dev/dri`. The module asserts this at eval time with a
+diagnostic showing the complete example.
 
 ## 3. Options (`services.crucible.*`)
 
 | Option | Type / default | Meaning |
 |---|---|---|
 | `enable` | bool, false | Enable the units. |
-| `user` | str, `"root"` | systemd `User=` for the units. Non-root = rootless podman (linger, subuid/subgid, setuid helpers, tmpfiles all handled, as in halogen's module). The weights sync unit and the pull unit are the exceptions: always root, because they restart the role units via `systemctl try-restart`, which a non-root user cannot do. |
+| `user` | str, `"root"` | systemd `User=` for the units. Non-root = rootless podman (linger, subuid/subgid, setuid helpers, tmpfiles all handled, as in halogen's module); declare a valid user with exactly one of `isSystemUser`/`isNormalUser`, a `uid`, a non-empty `group`, and the matching group (see [Quick start](#2-quick-start)). The weights sync unit and the pull unit are the exceptions: always root, because they restart the role units via `systemctl try-restart`, which a non-root user cannot do. |
 | `podmanHome` | str, `/var/lib/crucible` | `$HOME` for the units in rootless mode: image layers and stray state. Unused for root runs. Put it on a big volume. |
-| `image` | str, digest-pinned GHCR reference | Full `name:tag@sha256:...`. The pull unit fetches it and publishes it under a constant local tag (`localhost/crucible:pinned`) that the role units run, so the digest is confined to the pull unit — a digest in the role unit's `ExecStart` puts the download inside the outage. With `pull.enable = false`, the role units run `image` directly. A bare tag is allowed but warned against (mutable; the offline fallback then only means "a tag exists locally"). |
+| `image` | str, digest-pinned GHCR reference | Full `name:tag@sha256:...`. The pull unit fetches it and publishes it under a constant local tag (`localhost/crucible:pinned`) that the role units run, so the digest is confined to the pull unit — a digest in the role unit's `ExecStart` puts the download inside the outage. With `pull.enable = false`, the role units run `image` directly. A bare tag is allowed, but warned against when `pull.enable = true` (mutable; the offline fallback then only means "a tag exists locally"). |
 | `pull.enable` | bool, true | A oneshot unit pulls the pinned image before start, with retries and an "already in local storage" fallback keyed on the **manifest** digest (never the config id). The role units are ordered after it (`After=`/`Wants=`, never `Requires=`): a dead registry must not take a running server down. |
 | `modelsBaseDir` | str, required | Base directory; the mounted path is `<modelsBaseDir>/<modelProfile>/current` when `download.enable` **and** `download.toVersionedDir` are both true, else `<modelsBaseDir>/<modelProfile>`. |
 | `modelProfile` | str, `""` | Selects one built-in (or host-defined) profile. Unknown **or unset** name = eval error listing the available ones. |
-| `profiles` | attrsOf profile, the built-in catalog | The 13 built-ins from `nixos/profiles.json` as an **additive catalog**: a host definition merges in field-by-field over the built-in one, `environment` merges per key, and hosts may add new entries — see [Built-in profiles](#4-built-in-profiles). Fields per entry: `label`, `repo`, `revision`, `exclude`, `environment`, `serveArgs`. |
+| `profiles` | attrsOf profile, the built-in catalog | The 13 built-ins from `nixos/profiles.json` as an **additive catalog**: a host definition merges in field-by-field over the built-in one, `environment` merges per key, and hosts may add new entries — see [Built-in profiles](#4-built-in-profiles). Fields per entry: `label`, `repo`, `revision`, `exclude`, `environment`, `serveArgs`. A profile `revision` must be one safe path component (full commit sha or simple tag; no `/`, no leading `.`, no whitespace); the eval-time assertion enforces this when that profile is the active target revision (see [Weights lifecycle](#5-weights-lifecycle)). |
 | `port` | int, 8790 | Host port for the OpenAI-compatible endpoint (upstream default; deliberately not halogen's 8731). |
-| `bindAddress` | str, `"127.0.0.1"` | Address the published port binds. Loopback means `127.0.0.1`, `::1`, or `localhost`. See [Security](#6-security). |
+| `bindAddress` | str, `"127.0.0.1"` | Address the published port binds. Loopback means `127.0.0.1`, `::1` (bracketed or bare), or `localhost`; IPv6 literals are bracketed in the `-p` spec automatically. See [Security](#6-security). |
 | `apiKeyFile` | null or path, `null` | SOPS-provisioned key file mounted read-only and passed as `--api-key-file`; required when `bindAddress` is not loopback. |
 | `download.enable` | bool, true | Host-side `hf download` of the pinned revision into the versioned layout. |
 | `download.repo` | null or str, `null` | Override the active profile's repo. |
-| `download.revision` | null or str, `null` | Override the active profile's pinned revision. Must be non-empty when set (eval error otherwise): pinned revisions are the point, and upstream's floating-`main` catalog entries are pinned to captured commit shas. |
+| `download.revision` | null or str, `null` | Override the active profile's pinned revision. Must be non-empty and a safe single path component matching `[A-Za-z0-9][A-Za-z0-9._-]*` when set (full commit sha or simple tag; no `/` refs, no leading `.`, no whitespace; eval error otherwise): pinned revisions are the point, and revisions name directories under `versions/`. `scripts/bump-crucible.sh` resolves branch/tag refs to commit shas. Leave null to use the active profile's revision. |
 | `download.toVersionedDir` | bool, true | Versioned layout with a `current` symlink, and only when `download.enable` is also true — the module owns the layout only when it is the one fetching. `false` = mount the bare profile dir directly, with no `current` symlink and no intent file or path unit; the role unit's `ExecStartPre` is then a blocking `hf download` fetch (halogen's unversioned pattern). With `download.enable = false` the same bare profile dir is mounted, `ExecStartPre` is only a `test -d` guard, and nothing is fetched. |
 | `download.exclude` | [str], `[ ]` | `hf download --exclude` globs (e.g. skipping unused pack variants). This is the only exclusion source the fetch honours — see [Built-in profiles](#4-built-in-profiles). |
-| `download.versionsToKeep` | int, 2 | Total revision trees kept: the live tree plus at most `versionsToKeep - 1` rollback trees; the tree being staged is additionally protected during a fetch. `1` is legal and means "no rollback tree" — which removes instant rollback. |
+| `download.versionsToKeep` | int, 2 | Steady-state retention after a successful flip and verified restart: the live tree plus at most `versionsToKeep - 1` older marked rollback trees, so `versionsToKeep` total. Before a flip, prune protects the live tree, the staged tree, and the last verified-restart tree in addition to up to `versionsToKeep - 1` older marked candidates, so the transient worst case is `versionsToKeep + 2` marked trees during reshuffles or failed-restart paths. `1` is legal and means "no rollback tree" — which removes instant rollback. |
 | `environment` | attrsOf str, `{ }` | Extra `CRUCIBLE_*` env for the container, merged over the profile's defaults. Host keys win. |
 | `extraRunArgs` | [str], `[ ]` | Raw podman-run arguments, appended last (before the image reference). |
 | `allowedHosts` | [str], `[ "localhost" "127.0.0.1" "[::1]" ]` | `CRUCIBLE_ALLOWED_HOSTS` value (Host-header / DNS-rebinding guard). The image ships with no Host list; the loopback default is the module's addition. A reverse proxy's name is added here deliberately. IPv6 literals appear in Host headers bracketed, hence `"[::1]"`. |
 | `openFirewall` | bool, false | Opens `port` in the NixOS firewall. Diverges from halogen, which opens unconditionally; gated here. |
-| `metricsTextfileDir` | str, `""` | Directory for the node exporter textfile collector. The weights sync writes `crucible-weights.prom` here on every run. Empty (default) disables metrics. |
+| `metricsTextfileDir` | str, `""` | Directory for the node exporter textfile collector. The versioned weights sync writes `crucible-weights.prom` here on every run. Empty (default) disables metrics. Metrics exist only in the versioned layout (`download.enable` and `download.toVersionedDir` both true); in unversioned or download-off mode this option is inert and the module emits an eval warning when it is set. |
 
 ## 4. Built-in profiles
 
@@ -178,16 +198,28 @@ skipped.
   it and starts the background sync unit when it changes. The intent file
   carries the profile name because a stale unit definition triggered against a
   *different* profile's intent would sync the wrong repo into the wrong
-  layout; the sync unit refuses and defers to the reloaded unit instead.
+  layout; the sync unit refuses to sync and defers to the reloaded unit
+  instead.
+- Revisions must be a single safe path component (full commit sha or simple
+  tag matching `[A-Za-z0-9][A-Za-z0-9._-]*`): no `/`, no leading `.`, no
+  whitespace. The eval-time assertion enforces this on the effective target
+  revision (profile revision or `download.revision`), and the sync script
+  repeats the check on the intent file at run time before touching anything;
+  refs like `feature/x` must be resolved to a commit sha first (the bump tool
+  does this).
 - The sync unit (`crucible-weights.service`) prunes displaced versions
-  **before** fetching, fetches the pinned revision (idempotent, resumable
-  `hf download`), flips `current`, restarts the server units, and only then
-  prunes again. It always runs as root, regardless of `user`, because it
-  restarts the role units via `systemctl try-restart`. Its generated unit text
-  is byte-identical across revision bumps within a profile — the revision is
-  run-time state read from the intent file — because switch-to-configuration
-  restarts any unit whose text changed. A profile switch legitimately rewrites
-  it; a revision bump is a non-event.
+  **before** fetching (skipped on a restart retry; see
+  [Prune policy](#prune-policy-downloadversionstokeep)), fetches the pinned
+  revision (idempotent, resumable `hf download`), flips `current`, restarts
+  the active server units via `systemctl try-restart` (inactive or masked
+  units are left for their next start), verifies the active ones came back,
+  and only then prunes again. It always runs as root,
+  regardless of `user`, because it restarts the role units via `systemctl
+  try-restart`. Its generated unit text is byte-identical across revision
+  bumps within a profile — the revision is run-time state read from the
+  intent file — because switch-to-configuration restarts any unit whose text
+  changed. A profile switch legitimately rewrites it; a revision bump is a
+  non-event.
 - A finished download writes a **completion marker** inside its version tree:
   `rev=<revision>|repo=<repo>|excl=<exclusions>`. A tree counts as rollback
   material only when its marker matches the intent exactly. A matching marker
@@ -197,26 +229,56 @@ skipped.
   made rollback a permanent no-op. A missing, empty, or stale marker means
   the tree is a partial: the fetch re-verifies it (resuming from existing
   files) and the marker is written only after the download succeeds.
+- A verified restart writes a **restart-completion marker** beside the
+  version trees: `<profile>/.crucible-restart-ok` holds the revision whose
+  post-flip restart succeeded. The no-op exit requires all three: `current`
+  is the intent, that tree's completion marker matches, and the restart
+  marker names that revision. A failed restart leaves no marker naming the
+  new revision, so the next run retries the flip/restart/prune instead of
+  skipping as already complete. A run that gets past the intent guards and
+  does not take the no-op exit removes a restart marker naming its target
+  revision before touching anything else (under `set -e`, so a failed removal
+  fails the run): a marker from an earlier successful restart of that same
+  revision can never authorize a later no-op after a re-fetch with a stale
+  tree marker and a failed restart. A marker naming a different revision is
+  kept until the run succeeds, so the pre-flip prune protects the last
+  verified-restart tree the server may still be running.
 
 ### Prune policy (`download.versionsToKeep`)
 
 - **Before each fetch**, delete unprotected version dirs — everything except
-  the live `current` target and the revision being staged. **Trees without a
-  completion marker are removed outright and never counted**: ranking them by
-  mtime would let a newer partial evict an older complete tree, stranding a
-  failed switch with no way back. Marked trees are then deleted oldest first,
-  until at most `versionsToKeep - 1` older trees remain besides the two
-  protected ones. Pruning before the fetch bounds mid-transfer usage at the
-  current retention setting plus the staged tree, whatever a higher previous
-  setting left behind.
+  the live `current` target, the revision being staged, and the last
+  verified-restart tree (the revision in `.crucible-restart-ok`). **Trees
+  without a matching completion marker — unmarked or stale-marked — are
+  removed outright and never counted**: ranking them by mtime would let a
+  newer partial evict an older complete tree, stranding a failed switch with
+  no way back. Marked trees are then deleted oldest first, until at most
+  `versionsToKeep - 1` older trees remain besides the protected ones. Pruning
+  before the fetch bounds mid-transfer usage at the current retention setting
+  plus the staged tree and the last verified-restart tree, whatever a higher
+  previous setting left behind. The live tree, staged tree, and last
+  verified-restart tree can be three distinct protected names, so the pre-flip
+  worst case is `versionsToKeep + 2` marked trees (three protected plus up to
+  `versionsToKeep - 1` older marked candidates) during a reshuffle or on
+  failed-restart paths. After a successful flip and verified restart, the
+  post-flip prune keeps `versionsToKeep` total: the live tree plus at most
+  `versionsToKeep - 1` older marked rollback trees.
+- **The pre-flip prune is skipped on the restart-retry path** (when `current`
+  already is the complete intent and only the restart marker is missing): the
+  server is still running on an older complete tree, so pruning before the
+  retry could delete the rollback material it is bound to. The post-flip
+  prune enforces retention once the retry's restart is verified.
 - **After the symlink flip and a verified restart**, prune again, protecting
   only the live tree. That is what enforces retention for
   `versionsToKeep = 1`, and doing it after the restart is what keeps the old
   tree available as rollback material while the switch is still unproven.
-- Protection is the symlink target only — no `podman inspect` of the running
-  container. The bind mount pins the inode it was created from.
-- Default 2: during a fetch, the live tree, the tree being staged, and one
-  rollback tree; after the flip, one rollback tree is always present.
+- Protection is the live symlink target plus, pre-flip only, the staged
+  revision and the last verified-restart tree — no `podman inspect` of the
+  running container. The bind mount pins the inode it was created from.
+- Default 2: after a verified flip, the live tree plus one older marked
+  rollback tree. During a fetch up to four marked trees can exist
+  transiently — the live tree, the staged tree, the last verified-restart
+  tree if distinct, plus one older marked candidate (`versionsToKeep + 2`).
 - **`1` is legal and removes instant rollback.** The old tree is deleted once
   the new one is live, so there is no previous revision on disk to point
   `current` back at — a health gate's rollback-then-redeploy path needs that
@@ -225,6 +287,11 @@ skipped.
   the catalog spans ~16 GB (inkling2) to ~327 GB (deepseek-1017).
 
 ### Metrics
+
+Metrics exist only in the versioned layout (`download.enable` and
+`download.toVersionedDir` both true), because the weights sync unit is what
+writes them. In unversioned or download-off mode `metricsTextfileDir` is
+inert and the module emits an eval warning when it is set.
 
 With `metricsTextfileDir` set, every sync run writes
 `<metricsTextfileDir>/crucible-weights.prom` for the node exporter textfile
@@ -245,8 +312,9 @@ which relaxes the key requirement inside a container — **this module does not
 rely on it.**
 
 - **Loopback by default.** `bindAddress = "127.0.0.1"`: loopback publish only,
-  no key, safe. Loopback means `127.0.0.1`, `::1`, or `localhost`; anything
-  else is a routable bind and requires `apiKeyFile`, asserted at eval time.
+  no key, safe. Loopback means `127.0.0.1`, `::1` (bracketed or bare), or
+  `localhost`; anything else is a routable bind and requires `apiKeyFile`,
+  asserted at eval time.
 - **The key file, and who may own it.** `apiKeyFile` is provisioned by SOPS on
   the host, mounted read-only, and passed as `--api-key-file`. With a key
   file, every request except `GET /health` needs the key, even with the
@@ -314,9 +382,12 @@ scripts/bump-crucible.sh --set-profile <name> --repo <owner/repo> [--rev <ref>]
 - **`--check`** verifies that every pin in `nixos/module.nix` and
   `nixos/profiles.json` resolves upstream. **It writes nothing.** Exit codes:
   `0` every pin verified current, `1` a pin is stale or unresolvable (the
-  registry answered definitively), `2` nothing stale but at least one pin could
-  not be verified, `3` usage or tooling error. An unreachable upstream is never
-  reported as stale — only a definitive answer marks a pin bad.
+  registry answered definitively — including a missing bare image tag), `2`
+  nothing stale but at least one pin could not be verified (including a bare
+  mutable image tag that resolves, or a resolvable branch/tag profile
+  revision, both reported `UNVERIFIED` rather than ok), `3` usage or tooling
+  error. An unreachable upstream is never reported as stale — only a
+  definitive answer marks a pin bad.
 - **`--image <name:tag>`** resolves the tag's manifest digest and rewrites the
   `image` option default in `nixos/module.nix`, in place, and nothing else on
   that line. Only the crucible image repository is accepted. Re-run
@@ -325,26 +396,33 @@ scripts/bump-crucible.sh --set-profile <name> --repo <owner/repo> [--rev <ref>]
 - **`--set-profile <name> --repo <owner/repo> [--rev <ref>]`** rewrites the
   catalog entry in `nixos/profiles.json`: `repo` and `revision`, leaving the
   entry's other fields alone (a new entry is created with defaults, `label`
-  defaulting to the name). `--rev` defaults to the repo's `main`; a branch,
-  tag, or full sha is resolved to a commit sha before it is written, and an
-  unresolvable revision is refused rather than guessed. Re-run the suites —
-  the catalog feeds the rendered units, so `./tests/test-unit-invariance.sh`
-  and `./tests/test-eval-errors.sh` are the ones that can notice.
+  defaulting to the name). An omitted `--rev` uses the repository's default
+  branch via the Hugging Face API; an explicit branch or tag resolves via
+  `git ls-remote` (and a full sha is checked via the revision endpoint), with
+  the commit sha written. A branch name wins over a tag of the same name, and
+  an unresolvable revision is refused rather than guessed. Note that the
+  rewrite goes through `jq --indent 2`, which normalizes the JSON layout of
+  the shipped compact catalog: the first `--set-profile` write can therefore
+  show formatting-only churn across `nixos/profiles.json` alongside the actual
+  change. Re-run the suites — the catalog feeds the rendered units, so
+  `./tests/test-unit-invariance.sh` and `./tests/test-eval-errors.sh` are the
+  ones that can notice.
 
 ## 10. Testing
 
-Seven files under `tests/` — five runnable suites, the halogen fixture stub,
-and the Nix render harness they share. **None requires a GPU**: the Nix tests
-are render-and-grep and the script suites are stub-driven, the same
+Eight files under `tests/` — six runnable suites, plus the halogen fixture
+stub and the Nix render harness they share. **None requires a GPU**: the Nix
+tests are render-and-grep and the script suites are stub-driven, the same
 discipline halogen's suite uses.
 
 | File | What it pins |
 |---|---|
-| `tests/test-eval-errors.sh` | The eval-time assertions, positively and negatively: unknown and unset `modelProfile` (with the available-profiles listing), non-loopback bind without `apiKeyFile`, rootless user without a declared uid, empty `download.revision`, `versionsToKeep = 0`, plus the positive controls and the halogen mutual exclusion (against the real sibling repo when present, else `tests/fixtures/halogen-stub.nix`, so the case runs in CI instead of skipping). |
+| `tests/test-eval-errors.sh` | The eval-time assertions, positively and negatively: unknown and unset `modelProfile` (with the available-profiles listing), non-loopback bind without `apiKeyFile`, rootless user without a declared uid or incomplete NixOS user declaration, empty and unsafe `download.revision` (`feature/x`, `..`, leading dot), `versionsToKeep = 0`, the valid README-style rootless declaration (no failed `users.users.ollama` assertions when forcing `config.assertions`) and rendered tmpfiles ownership rules, plus the positive controls and the halogen mutual exclusion (against the real sibling repo when present, else `tests/fixtures/halogen-stub.nix`, so the case runs in CI instead of skipping). |
 | `tests/test-profile-catalog.sh` | The additive catalog semantics: the default catalog evaluates with all 13 built-ins; a host-added family keeps every built-in; overriding a built-in field preserves its `repo`/`exclude`/`environment`/`serveArgs`; overriding one `environment` key keeps its siblings; an unknown `modelProfile` lists the built-ins plus host additions; a host-added `modelProfile` evaluates. |
-| `tests/test-unit-invariance.sh` | The generated unit text: the crash-safe stop path (`ExecStop` `-`-prefixed with the `-t 130` drain, `ExecStopPost` backstop, `TimeoutStopSec` above the drain), `--replace`, the container contract, no `--network=host`, the loopback publish, rootless `HOME`/`XDG_RUNTIME_DIR`/`User=`, byte-invariance of every unit across revision bumps, the intent file's two lines and the path unit's wiring, the sync unit's root/`[Unit]` `StartLimit*`/no-`RemainAfterExit` shape, the retention numbers baked into the script, the unversioned render's blocking `ExecStartPre` fetch, the profile switch legitimately rewriting the weights unit, and the digest confined to the pull unit. |
-| `tests/test-pull-script.sh` | Executes the real rendered pull script against stub `podman`/`systemctl`/`runuser`: the happy path, the manifest-digest offline fallback succeeding on a manifest match and **refusing** a config id, the bare-tag fallback warning, two of the hand-off marker's three states (completed and pending; the absent-marker branch is not separately pinned), in-script retries, the privilege drop targeting the declared service user, and the hand-off verification: a restart that fails after enqueue leaves the marker `pending:` and exits 1, while a boot with the role unit still queued completes without waiting. Every absolute store path it stubs is first proved to exist and be executable. |
-| `tests/test-weights-script.sh` | Executes the real rendered weights sync script against stub `hf`/`systemctl`: the first-fetch happy path (argv, marker grammar, flip, restart, metric), the no-op re-run, **rollback to an older complete tree re-points and restarts without re-fetching**, the crash-between-marker-and-flip case finishing the flip without re-fetching, stale and empty markers forcing a re-fetch instead of aborting, a **newer markerless partial never evicting an older complete tree**, profile-mismatch and empty-revision refusals, fetch and restart failures publishing `failed` (never `complete`), and a mid-run intent change requeueing with `pending`. |
+| `tests/test-unit-invariance.sh` | The generated unit text: the crash-safe stop path (`ExecStop` `-`-prefixed with the `-t 130` drain, `ExecStopPost` backstop, `TimeoutStopSec` above the drain), `--replace`, the container contract, no `--network=host`, the loopback publish, rootless `HOME`/`XDG_RUNTIME_DIR`/`User=`, byte-invariance of every unit across revision bumps, the intent file's two lines and the path unit's wiring, the sync unit's root/`[Unit]` `StartLimit*`/no-`RemainAfterExit` shape, the retention numbers baked into the script, the unversioned render's blocking `ExecStartPre` fetch, `sysdArg` escaping of exclude globs and `%` in paths, the profile switch legitimately rewriting the weights unit, and the digest confined to the pull unit (pull `StartLimitIntervalSec=3600`, valid 64-hex image digests). |
+| `tests/test-pull-script.sh` | Executes the real rendered pull script against stub `podman`/`systemctl`/`runuser`: the happy path (including the exact `podman pull --quiet <image>` argv), the manifest-digest offline fallback succeeding on a manifest match, resolving the image id from the `<id> <digest>` listing and publishing it under the local tag even when the exact reference is not in local storage, and **refusing** a config id, the bare-tag fallback warning, all three hand-off marker states (completed, pending, and absent-marker skip), in-script retries, the privilege drop targeting the declared service user, the pending-marker write failure refusing the hand-off before the tag moves or any restart, run twice so the second run cannot skip as already handed off (case 13), a `try-restart` command failure leaving the marker `pending:` and exiting 1 (case 12), a `podman tag` failure after the pending marker leaving it `pending:` and re-attempting the tag on retry (case 14), the absent-marker + current-local-tag skip (case 15), and the hand-off verification: a restart that fails after enqueue leaves the marker `pending:` and exits 1, a unit in `SubState=auto-restart` is treated as a failed hand-off instead of waiting out the timeout, and a failed-state unit fails through failed-state detection rather than the timeout, while a boot with the role unit still queued completes without waiting. Every absolute store path it stubs is first proved to exist and be executable. |
+| `tests/test-weights-script.sh` | Executes the real rendered weights sync script against stub `hf`/`systemctl`: the first-fetch happy path (argv, marker grammar, flip, restart, metric), the no-op re-run, **rollback to an older complete tree re-points and restarts without re-fetching**, the crash-between-marker-and-flip case finishing the flip without re-fetching, stale and empty markers forcing a re-fetch instead of aborting, a **newer markerless partial never evicting an older complete tree**, profile-mismatch and empty-revision refusals, fetch and restart failures publishing `failed` (never `complete`), and a mid-run intent change requeueing with `pending` while the metric reports the new desired revision against the fetched current one (case 12). Cases 14-18 pin the restart-completion marker and prune policy: a failed-restart retry is gated by the restart marker (14), a stale-marked tree is removed as a partial (15), a restart retry skips the pre-flip prune (16), a stale restart marker is invalidated so a re-fetch plus failed restart cannot be wrongly skipped (17), and the pre-flip prune protects the last verified-restart tree (18). Case 19 refuses unsafe intent revisions (`feature/x`, `../x`) with no fetch or restart; case 20 models an inactive/masked role unit (zero `try-restart` calls, flip/marker/complete metric still succeed). |
+| `tests/test-bump-script.sh` | Offline regression suite for `scripts/bump-crucible.sh` against a temp copy with stub `curl`/`git`: `--check` digest pins (ok/stale/unverified), a bare mutable tag that resolves reported `UNVERIFIED` (exit 2) versus a missing tag `UNRESOLVABLE` (exit 1), profile sha pins via the HF revision endpoint (matching ok; differing/404 exit 1), ref pins peeling annotated tags to a commit sha while reported `UNVERIFIED` (exit 2) as mutable refs, with a missing ref `UNRESOLVABLE` (exit 1) and a git failure `UNVERIFIED` (exit 2); `--set-profile` annotated tag -> peeled commit (never the tag object), branch wins over a same-named tag, lightweight tag resolves to its commit, explicit `--rev main` resolves via `ls-remote` (not the default-branch API), omitted `--rev` uses the API, empty `--rev` refused with exit 3 and no writes, catalog fields preserved; `--image` rewrites only the module image default line and rejects other repos. |
 | `tests/fixtures/halogen-stub.nix` | The minimal halogen option surface (`services.halogenFlash.enable`, `.modelsDir`) used when the sibling `halogen-flash-flake` checkout is absent, so the mutual-exclusion case has teeth in CI. Declares nothing the module does not actually read. |
 | `tests/unit-invariance.nix` | The render harness: evaluates the module for a configuration and dumps every generated unit as `KEY=value` text for the shell suites to grep. Not a suite itself. |
 
@@ -356,16 +434,18 @@ discipline halogen's suite uses.
 environmental noise (unrealized store paths, `Unit sysinit.target not found`),
 the gate does not trust it: it fails when the invocation itself errors, and
 otherwise only on fatal markers — `Unbalanced quoting`, `bad unit file
-setting`, `fatal error` — and guards against verifying nothing at all (a render
-that produces no units fails the gate). It needs nothing beyond `nix` and
-`jq`: no GPU, root, or network beyond what `nix` itself needs to fetch the pin
-and the pinned systemd. Run it directly:
+setting`, `fatal error` — and guards against verifying the wrong set at all
+(the rendered unit-name set must equal exactly `crucible.service`,
+`crucible-pull.service`, `crucible-weights.path`, and
+`crucible-weights.service` per user; a missing or extra unit fails the gate).
+It needs nothing beyond `nix` and `jq`: no GPU, root, or network beyond what
+`nix` itself needs to fetch the pin and the pinned systemd. Run it directly:
 
 ```bash
 bash scripts/verify-units.sh
 ```
 
-CI (`.github/workflows/ci.yml`) runs all five suites plus the gate on every
+CI (`.github/workflows/ci.yml`) runs all six suites plus the gate on every
 pull request and push to `main`, as shell steps rather than flake `checks`:
 the suites resolve `<nixpkgs>` and build with it in the shell, and hermetic
 sandbox builds would need nested Nix.
@@ -393,7 +473,7 @@ Not implemented here, deliberately:
   `halogen-current` to Crucible's model id, swap the health-gate check, and do
   the GTT mutual-exclusion rollout.
 - **Scheduled bump CI**: this repo does ship a test workflow
-  (`.github/workflows/ci.yml` — the five suites and the verification gate on
+  (`.github/workflows/ci.yml` — the six suites and the verification gate on
   every pull request and push to `main`, see [Testing](#10-testing)), but not
   a scheduled bump workflow like halogen-flash-flake's
   `.github/workflows/bump-image.yml`, which opens a PR when upstream moves.

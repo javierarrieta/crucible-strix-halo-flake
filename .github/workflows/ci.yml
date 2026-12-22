@@ -34,5 +34,7 @@ jobs:
         run: bash tests/test-pull-script.sh
       - name: Weights-script suite
         run: bash tests/test-weights-script.sh
+      - name: Bump-script suite
+        run: bash tests/test-bump-script.sh
       - name: Systemd verification gate
         run: bash scripts/verify-units.sh

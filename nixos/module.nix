@@ -70,19 +70,32 @@ let
   targetRevision =
     if cfg.download.revision != null then cfg.download.revision else profileEntry.revision;
 
+  # A revision names a single directory directly under versions/ (prune
+  # enumerates immediate children and flips current to that tree), so it must
+  # be one safe path component: no '/', no leading '.', no whitespace, and
+  # non-empty. Full commit shas and simple tags pass.
+  revisionIsSafe = builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" targetRevision != null;
+
   # Loopback means 127.0.0.1, ::1, or localhost (the design's Security
-  # section). Anything else is a routable bind and requires a key file.
-  isLoopbackBind = builtins.elem cfg.bindAddress [ "127.0.0.1" "::1" "localhost" ];
+  # section), with an IPv6 literal accepted either bare or bracketed. Anything
+  # else is a routable bind and requires a key file.
+  bindAddressNormalized =
+    let
+      b = cfg.bindAddress;
+      bracketed = lib.hasPrefix "[" b && lib.hasSuffix "]" b;
+    in
+    if bracketed then builtins.substring 1 (builtins.stringLength b - 2) b else b;
+  isLoopbackBind = builtins.elem bindAddressNormalized [ "127.0.0.1" "::1" "localhost" ];
 
   # The address podman publishes on. An IPv6 literal must be bracketed in a
   # -p spec (a bare "::1:8790:8790" does not parse as host:host:container),
   # and "localhost" is normalised to 127.0.0.1 so the publish binds an
   # address rather than a name whose resolution is not this module's to
-  # decide.
+  # decide. Any normalized address containing ":" is an IPv6 literal.
   publishAddress =
-    if cfg.bindAddress == "::1" then "[::1]"
-    else if cfg.bindAddress == "localhost" then "127.0.0.1"
-    else cfg.bindAddress;
+    if bindAddressNormalized == "localhost" then "127.0.0.1"
+    else if lib.hasInfix ":" bindAddressNormalized then "[${bindAddressNormalized}]"
+    else bindAddressNormalized;
 
   # Rootless podman needs the setuid newuidmap/newgidmap: same reasoning as
   # halogen (virtualisation.podman.package bakes /run/wrappers into the
@@ -140,13 +153,14 @@ let
 
   # Quote one argv element for a systemd ExecStart line (systemd splits on
   # unquoted spaces; inside double quotes it honors \" and \\, and needs %
-  # doubled to escape specifier expansion). Same helper halogen uses.
+  # doubled to escape specifier expansion and $ doubled to escape environment
+  # variable expansion). Same helper halogen uses, extended with the $ escape.
   sysdArg =
     a:
     if builtins.match "[A-Za-z0-9_@+=:,./-]*" a != null then
       a
     else
-      "\"${lib.replaceStrings [ "\\" "\"" "%" ] [ "\\\\" "\\\"" "%%" ] a}\"";
+      "\"${lib.replaceStrings [ "\\" "\"" "%" "$" ] [ "\\\\" "\\\"" "%%" "$$" ] a}\"";
 
   # The role unit's pre-start guard. Versioned: refuse to start on a missing
   # tree (podman would happily create an empty bind source). Unversioned with
@@ -169,14 +183,24 @@ let
   # task's scope.
   weightsPreCheck =
     if versionedActive then
-      "${pkgs.coreutils}/bin/test -d '${toString currentLink}'"
+      lib.concatStringsSep " " (map sysdArg [ "${pkgs.coreutils}/bin/test" "-d" (toString currentLink) ])
     else if cfg.download.enable then
       let
-        excludeFlags = lib.concatMapStringsSep " " (g: " --exclude '${g}'") cfg.download.exclude;
+        hfArgv =
+          [
+            "${pkgs.python3Packages.huggingface-hub}/bin/hf"
+            "download"
+            (toString effectiveRepo)
+            "--revision"
+            (toString targetRevision)
+            "--local-dir"
+            (toString profileDir)
+          ]
+          ++ lib.concatMap (g: [ "--exclude" g ]) cfg.download.exclude;
       in
-      "${pkgs.python3Packages.huggingface-hub}/bin/hf download ${toString effectiveRepo} --revision '${toString targetRevision}' --local-dir '${toString profileDir}'${excludeFlags}"
+      lib.concatStringsSep " " (map sysdArg hfArgv)
     else
-      "${pkgs.coreutils}/bin/test -d '${toString profileDir}'";
+      lib.concatStringsSep " " (map sysdArg [ "${pkgs.coreutils}/bin/test" "-d" (toString profileDir) ]);
 
   # Fetch the pinned revision, prune what it displaced, then move the server
   # onto it. Runs as root regardless of `user`: it restarts the role units via
@@ -206,6 +230,10 @@ let
     hf=${pkgs.python3Packages.huggingface-hub}/bin/hf
     systemctl=${pkgs.systemd}/bin/systemctl
     markerName=.crucible-weights-complete
+    # Records the revision whose post-flip restart was verified live. Kept
+    # constant-path (revision is the file's content, not its name) so the
+    # unit text stays byte-identical across revision bumps.
+    restartMarkerFile="$profileDir/.crucible-restart-ok"
     restartUnits=${lib.escapeShellArg (lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames)}
     versionsToKeep=${toString cfg.download.versionsToKeep}
     excludeArgs=( ${lib.escapeShellArgs cfg.download.exclude} )
@@ -249,13 +277,23 @@ let
     # refusal exits non-zero so it stays visible, and the StartLimit bound
     # keeps it from churning.
     if [ "$intentProfile" != "$expectedProfile" ]; then
-      echo "crucible-weights: intent names profile '$intentProfile' but this unit is built for '$expectedProfile'; refusing to defer to the reloaded unit" >&2
+      echo "crucible-weights: intent names profile '$intentProfile' but this unit is built for '$expectedProfile'; refusing to sync; deferring to the reloaded unit" >&2
       exit 1
     fi
     if [ -z "$revision" ]; then
       echo "crucible-weights: $intentFile has an empty revision; refusing to guess" >&2
       exit 1
     fi
+    # Defense in depth for the eval-time revision assertion: a revision is a
+    # single directory name under versions/. Anything that could escape the
+    # tree ('..', a leading '.', a '/') or break path handling (whitespace)
+    # is refused before targetDir is computed or anything is fetched.
+    case "$revision" in
+      .*|*/*|*[[:space:]]*)
+        echo "crucible-weights: unsafe revision '$revision' in $intentFile; refusing to sync (revisions must be a single safe path component)" >&2
+        exit 1
+        ;;
+    esac
     targetDir="$versionsDir/$revision"
 
     # The symlink is the single source of truth for what is live: the running
@@ -297,28 +335,61 @@ let
       fi
     fi
 
-    # Nothing to do only when the live tree IS the intent and that tree is
-    # proven complete. A matching marker with `current` pointing elsewhere is
-    # the rollback / crash-before-flip case: fall through and re-point (and
-    # restart) without re-fetching. A stale marker on the live revision
-    # re-fetches with the new exclusion set.
-    if [ "$active" = "$revision" ] && [ "$needFetch" -eq 0 ]; then
+    # Restart-completion marker: a revision whose flip succeeded but whose
+    # restart failed is already live-and-complete on disk, so without this
+    # marker a systemd retry would take the no-op path below and never
+    # re-issue the restart, leaving the server on the old weights.
+    restartOk=""
+    if [ -r "$restartMarkerFile" ]; then
+      restartOk="$(head -n 1 -- "$restartMarkerFile" 2>/dev/null || true)"
+    fi
+
+    # Nothing to do only when the live tree IS the intent, that tree is
+    # proven complete, AND the post-flip restart for that revision completed.
+    # A matching weights marker with `current` pointing elsewhere is the
+    # rollback / crash-before-flip case: fall through and re-point (and
+    # restart) without re-fetching. A stale weights marker on the live
+    # revision re-fetches with the new exclusion set. An active complete tree
+    # without a matching restart marker is the retry of a failed restart:
+    # skip the fetch, redo the flip/restart/verification, prune, and record
+    # the marker.
+    if [ "$active" = "$revision" ] && [ "$needFetch" -eq 0 ] && [ "$restartOk" = "$revision" ]; then
       echo "crucible-weights: revision $revision already active and complete, nothing to do"
       trap - EXIT
       write_metric complete
       exit 0
     fi
 
+    # A non-no-op run that targets the same revision as the persistent
+    # restart marker is about to redo that revision's work (fetch, flip,
+    # and/or restart), so clear the marker before touching the tree: a marker
+    # left by an earlier verified restart of this same revision must not
+    # authorize a later no-op if this run re-fetches (e.g. a stale tree marker
+    # or a newer exclusion set) and then fails its restart. Under `set -e` an
+    # rm failure fails the run rather than leaving a marker that could
+    # authorize a wrong skip. A marker for a DIFFERENT revision is kept: it
+    # names the last verified-restart tree, which the pre-flip prune below
+    # protects while the server may still be bound to it; a successful run
+    # overwrites it with the new revision. The in-memory `restartOk` is kept
+    # for the pre-flip prune in both cases.
+    if [ "$restartOk" = "$revision" ]; then
+      rm -f -- "$restartMarkerFile"
+    fi
+
     # Retention prune. Deletes unprotected version dirs — everything except the
     # protected names passed as arguments — oldest first, until at most `keep`
-    # older trees remain. Protection is the symlink target only; there is no
-    # container inspection here, because the bind mount pins the inode.
-    # Unmarked trees are NOT rollback candidates at all: they are removed
-    # outright. Counting them (by mtime) would let a newer partial evict a
-    # complete older tree, stranding a failed switch with no way back.
+    # older trees remain. Protection is exactly the names the caller passes
+    # (the live tree, the staged revision, and pre-flip the last verified
+    # restart tree); there is no container inspection here, because the bind
+    # mount pins the inode.
+    # A tree is a rollback candidate ONLY when its marker matches that
+    # directory's revision, this repo, and this exclusion set. Unmarked OR
+    # stale-marked trees are partials and are removed outright: counting them
+    # (by mtime) would let a newer partial evict a complete older tree,
+    # stranding a failed switch with no way back.
     prune() { # keep, then protected dir names
       local keep="$1"; shift
-      local candidates=() partials=() d base p
+      local candidates=() partials=() d base p markerLine=""
       for d in "$versionsDir"/*; do
         [ -d "$d" ] || continue
         base="''${d##*/}"
@@ -327,7 +398,11 @@ let
           [ "$base" = "$p" ] && skip=1
         done
         [ "$skip" -eq 1 ] && continue
+        markerLine=""
         if [ -s "$d/$markerName" ]; then
+          markerLine="$(head -n 1 -- "$d/$markerName" 2>/dev/null || true)"
+        fi
+        if [ "$markerLine" = "rev=$base|repo=$repo|excl=$exclusionsStr" ]; then
           candidates+=("$d")
         else
           partials+=("$d")
@@ -350,9 +425,22 @@ let
     }
 
     # Free the space BEFORE the fetch: mid-transfer usage is then bounded at the
-    # current retention setting plus the staged tree, whatever a higher previous
-    # setting left behind.
-    prune $((versionsToKeep - 1)) "$active" "$revision"
+    # current retention setting plus the staged tree and the last verified
+    # restart tree — the pre-flip worst case of `versionsToKeep + 2` marked
+    # trees (three protected names plus up to versionsToKeep - 1 older marked
+    # candidates), whatever a higher previous setting left behind. Protection
+    # includes `$restartOk`: on a path that does fetch (stale tree marker,
+    # newer intent) while the server's last verified tree is older than
+    # `$active`, that tree is rollback material the running server may still
+    # be bound to. Skip it on the restart-retry path (active IS the complete
+    # target, only the restart marker is missing): the server is still
+    # running on an older complete tree, and the pre-flip prune protects only
+    # the flipped target plus the last verified tree, so it could delete
+    # the very tree the server may still be bound to. The post-flip prune
+    # enforces retention once the restart is verified.
+    if [ "$active" != "$revision" ] || [ "$needFetch" -eq 1 ]; then
+      prune $((versionsToKeep - 1)) "$active" "$revision" "$restartOk"
+    fi
 
     if [ "$needFetch" -eq 1 ]; then
       write_metric pending
@@ -376,24 +464,37 @@ let
 
     trap - EXIT
 
-    # The new tree is on disk and linked; now it is safe to move the server onto
-    # it. try-restart so a host that has the unit masked does not fail the sync.
+    # The new tree is on disk and linked; now it is safe to move the active
+    # server units onto it. Only units that are active right now are
+    # try-restarted and verified: an inactive or masked unit must not fail the
+    # sync (it will load the flipped current on its next start), and
+    # try-restart exits 0 even for a unit that fails to come back, so active
+    # units are checked after the restart rather than publishing `complete`
+    # over a dead server.
     if [ -n "$restartUnits" ]; then
-      echo "crucible-weights: restarting $restartUnits to load $revision"
-      # try-restart exits 0 even for a unit that fails to come back, so the
-      # outcome is checked rather than publishing `complete` over a dead server.
-      if ! "$systemctl" try-restart $restartUnits; then
-        echo "crucible-weights: restart of $restartUnits failed" >&2
-        write_metric failed
-        exit 1
-      fi
+      activeRestartUnits=""
       for _u in $restartUnits; do
-        if ! "$systemctl" is-active --quiet "$_u"; then
-          echo "crucible-weights: $_u is not active after the restart" >&2
+        if "$systemctl" is-active --quiet "$_u"; then
+          activeRestartUnits="$activeRestartUnits $_u"
+        fi
+      done
+      if [ -n "$activeRestartUnits" ]; then
+        echo "crucible-weights: restarting$activeRestartUnits to load $revision"
+        if ! "$systemctl" try-restart $activeRestartUnits; then
+          echo "crucible-weights: restart of$activeRestartUnits failed" >&2
           write_metric failed
           exit 1
         fi
-      done
+        for _u in $activeRestartUnits; do
+          if ! "$systemctl" is-active --quiet "$_u"; then
+            echo "crucible-weights: $_u is not active after the restart" >&2
+            write_metric failed
+            exit 1
+          fi
+        done
+      else
+        echo "crucible-weights: no active server unit among$restartUnits; skipping restart (inactive or masked units load current on next start)"
+      fi
     fi
 
     # Prune only AFTER the restart succeeded and the units are verified
@@ -403,6 +504,14 @@ let
     # again — protecting just the live tree still enforces the setting even
     # for versionsToKeep=1 (the old tree becomes the next bump's victim).
     prune $((versionsToKeep - 1)) "$revision"
+
+    # Record that the server is running this revision, but only after the
+    # post-flip prune: a run that dies while pruning must still redo the prune
+    # on retry. An unchecked write failure costs at most one extra restart,
+    # never a wrong skip.
+    if ! printf '%s\n' "$revision" > "$restartMarkerFile"; then
+      echo "crucible-weights: could not record the completed restart in $restartMarkerFile; the next run may restart once more" >&2
+    fi
 
     write_metric complete
 
@@ -416,6 +525,9 @@ let
     _nowRevision="$(sed -n '2p' "$intentFile" | tr -d '[:space:]')"
     if [ "$_nowProfile" != "$expectedProfile" ] || [ "$_nowRevision" != "$revision" ]; then
       echo "crucible-weights: intent moved to $_nowProfile@$_nowRevision mid-run; requeueing" >&2
+      # The metric must report the NEW desired revision while `active` stays on
+      # the revision that was actually fetched and restarted.
+      revision="$_nowRevision"
       write_metric pending
       exit 1
     fi
@@ -452,7 +564,7 @@ let
     # it moves when nixpkgs does. (`env` comes from coreutils, NOT util-linux —
     # halogen learned this the hard way.)
     #
-    # The script does also run bare sleep/grep/cat/mkdir, so this unit does
+    # The script does also run bare sleep/cat/mkdir, so this unit does
     # depend on that default PATH (as of this lock it resolves to coreutils,
     # findutils, gnugrep, gnused, systemd — note the missing util-linux, which
     # is exactly why runuser above is store-pathed). That dependency is
@@ -474,6 +586,9 @@ let
     # it at a temp dir instead of needing root.
     stateDir=''${CRUCIBLE_STATE_DIR:-/var/lib/crucible-pull}
     markerFile="$stateDir/published-image-id"
+    # Image id resolved from the manifest-digest listing when the offline
+    # fallback fires. Empty unless a digest match proved the bytes are local.
+    digestId=""
 
     attempts=3
     n=1
@@ -494,8 +609,18 @@ let
         # different hash from the `sha256:` in a pinned reference -- halogen
         # compared the two once, the fallback never fired, and a registry
         # outage took the server down instead of being ignored (llm01,
-        # 2026-12-03). tests/test-pull-script.sh pins the distinction.
-        if podman images --digests --format '{{.Digest}}' | grep -qxF "$CRUCIBLE_DIGEST"; then
+        # 2026-12-03). tests/test-pull-script.sh pins the distinction. The
+        # listing carries `<image id> <digest>` per local image so the offline
+        # path also knows which id to publish under the local tag; the digest
+        # is matched as an exact whole field, never merely present somewhere
+        # on the line, so a config id can never satisfy it.
+        while read -r _id _digest; do
+          if [ "$_digest" = "$CRUCIBLE_DIGEST" ]; then
+            digestId="$_id"
+            break
+          fi
+        done < <(podman images --digests --format '{{.ID}} {{.Digest}}' 2>/dev/null || true)
+        if [ -n "$digestId" ]; then
           echo "crucible: pull failed, pinned digest already in local storage"
         else
           echo "crucible: pull failed and $CRUCIBLE_IMAGE is not available locally" >&2
@@ -509,14 +634,18 @@ let
       fi
     fi
 
-    # Publish the pinned bytes under the constant tag the role units run. Tag
-    # the image ID rather than the reference so a digest-pinned `image` needs
-    # no special handling here. No `set -e` (a failed pull is handled, not
-    # fatal), so both lookups are checked explicitly: an empty id would
-    # otherwise reach `podman tag` as an empty argument.
+    # Resolve the pinned image id. The exact reference is preferred; the
+    # offline manifest-digest fallback resolved an id from the digest listing
+    # and uses that when the reference itself is not in local storage. No
+    # `set -e` (a failed pull is handled, not fatal), so both lookups are
+    # checked explicitly: an empty id would otherwise reach `podman tag` as an
+    # empty argument.
     pinnedId=""
     if podman image exists "$CRUCIBLE_IMAGE"; then
       pinnedId="$(podman image inspect --format '{{.Id}}' "$CRUCIBLE_IMAGE")"
+    fi
+    if [ -z "$pinnedId" ] && [ -n "$digestId" ]; then
+      pinnedId="$digestId"
     fi
     if [ -z "$pinnedId" ]; then
       echo "crucible: $CRUCIBLE_IMAGE is not in local storage; cannot publish $CRUCIBLE_LOCAL_IMAGE" >&2
@@ -525,10 +654,6 @@ let
     previousId=""
     if podman image exists "$CRUCIBLE_LOCAL_IMAGE"; then
       previousId="$(podman image inspect --format '{{.Id}}' "$CRUCIBLE_LOCAL_IMAGE")"
-    fi
-    if ! podman tag "$pinnedId" "$CRUCIBLE_LOCAL_IMAGE"; then
-      echo "crucible: could not tag $pinnedId as $CRUCIBLE_LOCAL_IMAGE" >&2
-      exit 1
     fi
 
     # The marker is what makes a failed hand-off recoverable, and the skip
@@ -539,10 +664,12 @@ let
     #   <id>          the hand-off completed for that id; nothing is owed only
     #                 when it equals the id being published right now
     #   pending:<id>  this unit died mid-hand-off; the restart is still owed
-    #   (absent)      predates the marker, or the state dir was wiped: treat
-    #                 as completed. Any marker that does not equal the current
-    #                 id — `pending:<id>` or a stale completed id — forces the
-    #                 restart; only an exact match, or no file at all, skips.
+    #   (absent/empty) predates the marker, the state dir was wiped, or the
+    #                 marker is unreadable: treat as completed. Any non-empty
+    #                 marker that does not equal the current id —
+    #                 `pending:<id>` or a stale completed id — forces the
+    #                 restart; only an exact match, or an absent/empty
+    #                 (unreadable) marker, skips.
     published=""
     if [ -r "$markerFile" ]; then
       published="$(cat "$markerFile")"
@@ -552,29 +679,52 @@ let
       echo "crucible: $CRUCIBLE_LOCAL_IMAGE already names $CRUCIBLE_IMAGE and the role units already restarted onto it; server left alone"
       exit 0
     fi
+
+    # A hand-off is needed. Write the pending marker BEFORE the tag moves: if
+    # this write fails, the tag is still the old one, so the next retry sees
+    # previousId != pinnedId and comes back through here instead of treating
+    # the moved tag plus an absent marker as an already-completed hand-off.
+    # With the tag published first, a failed marker write orphaned the
+    # hand-off: the retry saw previousId == pinnedId and skipped the restart.
+    mkdir -p "$stateDir"
+    if ! printf 'pending:%s\n' "$pinnedId" > "$markerFile"; then
+      echo "crucible: could not write $markerFile; refusing hand-off (no tag moved, no restart issued)" >&2
+      exit 1
+    fi
+
+    # Publish the pinned bytes under the constant tag the role units run. Tag
+    # the image ID rather than the reference so a digest-pinned `image` needs
+    # no special handling here.
+    if ! podman tag "$pinnedId" "$CRUCIBLE_LOCAL_IMAGE"; then
+      echo "crucible: could not tag $pinnedId as $CRUCIBLE_LOCAL_IMAGE" >&2
+      exit 1
+    fi
     echo "crucible: $CRUCIBLE_LOCAL_IMAGE -> $CRUCIBLE_IMAGE"
 
     if [ -n "$restartUnits" ]; then
       # try-restart: never START a server that is down (on a boot the role
       # unit is still queued behind this one, and it will run the local tag
       # itself). --no-block: this unit can be started from inside the switch
-      # transaction, where the role unit may already carry a queued job.
-      # Record the intent BEFORE the restart; a failure to enqueue takes the
-      # non-zero path.
-      mkdir -p "$stateDir"
-      if ! printf 'pending:%s\n' "$pinnedId" > "$markerFile"; then
-        echo "crucible: could not write $markerFile; a failed hand-off will not be retried" >&2
-      fi
+      # transaction, where the role unit may already carry a queued job. A
+      # failure to enqueue takes the non-zero path (the marker already says
+      # pending).
 
-      # Which units were actually running before the restart? try-restart only
-      # restarts active units, and on a boot the role unit is still queued
-      # behind this one — a queued-but-never-started unit is not a failed
-      # hand-off, and waiting for it here would deadlock the switch
-      # transaction this unit may be running inside.
+      # Which units were actually running before the restart? Include active
+      # (and reloading) units plus units already failed or waiting in
+      # auto-restart: `is-active` returns non-zero for a failed unit, so
+      # using it alone would drop exactly the units whose failed hand-off
+      # must be verified, leaving runningUnits empty and the script recording
+      # `completed` without checking. On a boot the role unit is genuinely
+      # inactive/dead (still queued behind this one): skip it, because waiting
+      # for it here would deadlock the switch transaction this unit may be
+      # running inside.
       runningUnits=""
       declare -A beforeTs
       for _u in $restartUnits; do
-        if "$systemctl" is-active --quiet "$_u"; then
+        _state="$("$systemctl" show "$_u" --property=ActiveState --value 2>/dev/null || echo unknown)"
+        _substate="$("$systemctl" show "$_u" --property=SubState --value 2>/dev/null || echo unknown)"
+        if [ "$_state" = active ] || [ "$_state" = reloading ] \
+          || [ "$_state" = failed ] || [ "$_substate" = auto-restart ]; then
           runningUnits="$runningUnits $_u"
           # Capture the activation timestamp BEFORE the restart: right after
           # `--no-block` returns, the OLD instance may still report `active`
@@ -596,12 +746,15 @@ let
       # running is running the NEW instance again: if the restart later
       # fails, the marker must still say `pending:` so the next run re-issues
       # it instead of skipping on an exact id match. A failed unit exits at
-      # once; a unit still mid-restart is waited for (the stop drain alone
-      # is up to 130 s); a timeout leaves `pending:` and fails the run — the
-      # next run re-issues the restart. The cost of a pending marker is one
-      # extra try-restart per subsequent pull run; the cost of a false
-      # completed marker is a silently undeployed bump. The bounds are
-      # overridable for the test harness (CRUCIBLE_HANDOFF_WAIT / _INTERVAL).
+      # once (`ActiveState=failed`), and a Restart=on-failure role unit shows
+      # `SubState=auto-restart` while it waits to be restarted, which is also
+      # a failed hand-off rather than a slow one; a unit still mid-restart is
+      # waited for (the stop drain alone is up to 130 s); a timeout leaves
+      # `pending:` and fails the run — the next run re-issues the restart. The
+      # cost of a pending marker is one extra try-restart per subsequent pull
+      # run; the cost of a false completed marker is a silently undeployed
+      # bump. The bounds are overridable for the test harness
+      # (CRUCIBLE_HANDOFF_WAIT / _INTERVAL).
       handoffWait=''${CRUCIBLE_HANDOFF_WAIT:-240}
       handoffInterval=''${CRUCIBLE_HANDOFF_INTERVAL:-5}
       if [ -n "$runningUnits" ]; then
@@ -611,8 +764,9 @@ let
           anyFailed=0
           for _u in $runningUnits; do
             state="$("$systemctl" show "$_u" --property=ActiveState --value 2>/dev/null || echo unknown)"
+            substate="$("$systemctl" show "$_u" --property=SubState --value 2>/dev/null || echo unknown)"
             ts="$("$systemctl" show "$_u" --property=ExecMainStartTimestamp --value 2>/dev/null || echo none)"
-            if [ "$state" = failed ]; then
+            if [ "$state" = failed ] || [ "$substate" = auto-restart ]; then
               anyFailed=1
               allNew=0
             elif [ "$state" != active ] || [ "$ts" = "''${beforeTs[$_u]}" ] || [ "$ts" = none ]; then
@@ -624,7 +778,7 @@ let
             break
           fi
           if [ "$anyFailed" -eq 1 ]; then
-            echo "crucible: a restarted unit is failed; hand-off left pending" >&2
+            echo "crucible: a restarted unit is failed or in auto-restart; hand-off left pending" >&2
             exit 1
           fi
           if [ "$waited" -ge "$handoffWait" ]; then
@@ -815,8 +969,8 @@ in
         confined to the pull unit: a digest in the role unit's ExecStart would
         put the download inside the outage. With pull.enable = false the role
         units run this reference directly.
-        A bare tag is allowed but warned against (mutable; the offline
-        fallback then only means "a tag exists locally").
+        A bare tag is allowed, but warned against when pull.enable = true
+        (mutable; the offline fallback then only means "a tag exists locally").
         scripts/bump-crucible.sh writes the pinned form.
       '';
     };
@@ -860,11 +1014,26 @@ in
         options = {
           label = lib.mkOption { type = lib.types.str; description = "Human-readable one-liner."; };
           repo = lib.mkOption { type = lib.types.str; description = "Hugging Face repo (owner/name)."; };
-          revision = lib.mkOption { type = lib.types.str; description = "Pinned revision: commit sha or ref."; };
+          revision = lib.mkOption {
+            type = lib.types.str;
+            description = ''
+              Pinned revision: a full commit sha or a simple tag that is one
+              safe directory-name component (must match
+              [A-Za-z0-9][A-Za-z0-9._-]*: no '/', no leading '.', no
+              whitespace). Ref names containing '/' are rejected at eval time
+              when that profile is the active target revision; an explicit
+              download.revision is checked instead.
+              scripts/bump-crucible.sh resolves refs to commit shas.
+            '';
+          };
           exclude = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [ ];
-            description = "hf download --exclude globs.";
+            description = ''
+              Reserved and not read by the fetch. Exclusions come from the
+              host-wide `download.exclude`: a per-profile glob would silently
+              change what a different profile fetches.
+            '';
           };
           environment = lib.mkOption {
             type = lib.types.attrsOf lib.types.str;
@@ -897,12 +1066,13 @@ in
       type = lib.types.str;
       default = "127.0.0.1";
       description = ''
-        Address the published port binds. Loopback means 127.0.0.1, ::1, or
-        localhost. A routable address requires apiKeyFile (eval error
-        otherwise). Known caveat: rootless pasta's published-port forwarding
-        may not bind a non-loopback address correctly; for a routable bind
-        either verify on the host or put a reverse proxy in front of a
-        loopback publish.
+        Address the published port binds. Loopback means 127.0.0.1, ::1
+        (bracketed or bare), or localhost. IPv6 literals are bracketed in the
+        -p spec automatically. A routable address requires apiKeyFile (eval
+        error otherwise). Known caveat: rootless pasta's published-port
+        forwarding may not bind a non-loopback address correctly; for a
+        routable bind either verify on the host or put a reverse proxy in
+        front of a loopback publish.
       '';
     };
 
@@ -937,9 +1107,14 @@ in
             type = lib.types.nullOr lib.types.str;
             default = null;
             description = ''
-              Override the active profile's pinned revision. Must be
-              non-empty when set (eval error otherwise): the design mandates
-              pinned revisions.
+              Override the active profile's pinned revision. Must be non-empty
+              when set and a safe single directory-name component matching
+              [A-Za-z0-9][A-Za-z0-9._-]* (full commit sha or simple tag; no
+              '/', no leading '.', no whitespace), both eval errors otherwise:
+              the revision names the tree under versions/ and the design
+              mandates pinned revisions. scripts/bump-crucible.sh resolves
+              refs to commit shas. Leave null to use the active profile's
+              revision.
             '';
           };
 
@@ -963,11 +1138,17 @@ in
             type = lib.types.ints.positive;
             default = 2;
             description = ''
-              Total revision trees kept: the live tree plus at most
-              versionsToKeep - 1 rollback trees; the tree being staged is
-              additionally protected during a fetch. 1 is legal and means "no
-              rollback tree" — that removes instant rollback (the health
-              gate's rollback-then-redeploy path needs the old tree).
+              Revision trees kept in steady state (after a successful flip and
+              verified restart, the post-flip prune keeps the live tree plus at
+              most versionsToKeep - 1 older marked rollback trees, so
+              versionsToKeep total). Before a flip, the pre-flip prune protects
+              the live tree, the tree being staged, and the last
+              verified-restart tree in addition to up to versionsToKeep - 1
+              older marked candidates, so the transient worst case is
+              versionsToKeep + 2 marked trees during a reshuffle or on the
+              failed-restart paths. 1 is legal and means "no rollback tree" —
+              that removes instant rollback (the health gate's
+              rollback-then-redeploy path needs the old tree).
             '';
           };
         };
@@ -1009,7 +1190,10 @@ in
       description = ''
         Directory for the node exporter textfile collector. The weights sync
         writes crucible-weights.prom here on every run. Empty (default)
-        disables metrics.
+        disables metrics. Metrics and the weights sync exist only in the
+        versioned layout (download.enable and download.toVersionedDir both
+        true); in unversioned or download-off mode this option is inert, and
+        the module emits an eval warning when it is set.
       '';
     };
   };
@@ -1023,6 +1207,25 @@ in
           # nixos-configurations wires both flakes as inputs, so both trees
           # are visible in one evaluation and the assert has real teeth.
           halogenTreeVisible = lib.hasAttrByPath [ "services" "halogenFlash" ] options;
+          # Guarded rootless-user lookups: an undeclared user must produce
+          # this diagnostic, not an "attribute missing" crash. NixOS itself
+          # requires exactly one of isSystemUser/isNormalUser and a non-empty
+          # group, and tmpfiles needs a real group name.
+          rootlessUserPresent = lib.hasAttr cfg.user config.users.users;
+          rootlessUser = if rootlessUserPresent then config.users.users.${cfg.user} else { };
+          rootlessUserIsClassified =
+            ((if (rootlessUser.isSystemUser or false) then 1 else 0)
+              + (if (rootlessUser.isNormalUser or false) then 1 else 0)) == 1;
+          rootlessUserComplete =
+            rootlessUserPresent
+            && (rootlessUser.uid or null) != null
+            && rootlessUserIsClassified
+            && ((rootlessUser.group or "") != "");
+          # Only evaluate targetRevision's path-safety when it can be resolved:
+          # an unknown profile with no download.revision is reported by the
+          # modelProfile assertion alone, not by an early profile lookup throw.
+          revisionCheckable = cfg.download.revision != null
+            || builtins.hasAttr cfg.modelProfile cfg.profiles;
         in
         lib.optionals (halogenTreeVisible) [
           {
@@ -1033,22 +1236,21 @@ in
         ++ [
           {
             assertion = !cfg.enable || isLoopbackBind || cfg.apiKeyFile != null;
-            message = "services.crucible: bindAddress ${lib.generators.toPretty {} cfg.bindAddress} is not loopback (127.0.0.1, ::1, localhost); set services.crucible.apiKeyFile to a SOPS-provisioned key file, or bind loopback.";
+            message = "services.crucible: bindAddress ${lib.generators.toPretty {} cfg.bindAddress} is not loopback (127.0.0.1, ::1, [::1], localhost); set services.crucible.apiKeyFile to a SOPS-provisioned key file, or bind loopback.";
           }
           # Guarded attrsOf lookup (nixpkgs convention): an undeclared user
           # must produce this diagnostic, not an "attribute missing" crash.
           {
-            assertion = !cfg.enable || cfg.user == "root"
-              || (lib.hasAttr cfg.user config.users.users && config.users.users.${cfg.user}.uid != null);
-            message = "services.crucible: user ${lib.generators.toPretty {} cfg.user} has no declared uid. Rootless podman needs XDG_RUNTIME_DIR=/run/user/<uid>; declare users.users.${cfg.user}.uid (llm01 uses 27002 for ollama).";
+            assertion = !cfg.enable || cfg.user == "root" || rootlessUserComplete;
+            message = "services.crucible: user ${lib.generators.toPretty {} cfg.user} has no declared uid or an incomplete NixOS user declaration. Rootless podman needs XDG_RUNTIME_DIR=/run/user/<uid> and tmpfiles needs a real group; declare, e.g., users.groups.${cfg.user} = { }; users.users.${cfg.user} = { isSystemUser = true; uid = 27002; group = \"${cfg.user}\"; }; (llm01 uses 27002 for ollama).";
           }
           {
             assertion = !cfg.enable || cfg.download.revision == null || cfg.download.revision != "";
             message = "services.crucible.download.revision must be non-empty: the design mandates pinned revisions. Leave it null to use the active profile's revision.";
           }
           {
-            assertion = !cfg.enable || cfg.download.versionsToKeep >= 1;
-            message = "services.crucible.download.versionsToKeep must be >= 1.";
+            assertion = !cfg.enable || !revisionCheckable || revisionIsSafe;
+            message = "services.crucible: target revision ${lib.generators.toPretty {} targetRevision} is not a safe single path component (must match [A-Za-z0-9][A-Za-z0-9._-]*: no '/', no leading '.', no whitespace, non-empty). Revisions name directories under versions/; commit shas and simple tags pass, and scripts/bump-crucible.sh resolves ref names to commit shas.";
           }
           {
             assertion = !cfg.enable || builtins.hasAttr cfg.modelProfile cfg.profiles;
@@ -1167,10 +1369,14 @@ in
         };
         # Bound the retry storm: a persistently unreachable registry or a
         # digest that never resolves would otherwise restart every 60 s
-        # forever.
+        # forever. Each start can spend up to ~30 s in the script's own
+        # retries before RestartSec=60 delays the next, so 10 starts span
+        # roughly 13-15 minutes; a 600 s window could never accumulate 10 and
+        # the burst limit would be dead. One hour makes the 10-start bound
+        # real while still allowing minutes of transient registry trouble.
         unitConfig = {
           StartLimitBurst = 10;
-          StartLimitIntervalSec = 600;
+          StartLimitIntervalSec = 3600;
         };
       };
     })
@@ -1217,7 +1423,20 @@ in
         } - -"
         "d ${cfg.podmanHome} 0750 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
         "d ${profileDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
-        "Z ${profileDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+        # Z fixes ownership recursively but mode '-' leaves existing modes
+        # alone: forcing 0755 recursively here would make the weights and
+        # .cache world-readable (and directories world-executable).
+        "Z ${profileDir} - ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+      ];
+    })
+    (lib.mkIf (cfg.enable && cfg.metricsTextfileDir != "" && !versionedActive) {
+      warnings = [
+        ''
+          services.crucible.metricsTextfileDir (${cfg.metricsTextfileDir}) is
+          set but metrics are only written by the versioned weights sync unit,
+          which is inactive (download.enable and download.toVersionedDir must
+          both be true). The setting is inert in unversioned or download-off
+          mode.''
       ];
     })
     (lib.mkIf (cfg.enable && cfg.openFirewall) {

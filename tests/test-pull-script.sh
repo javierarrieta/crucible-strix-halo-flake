@@ -85,7 +85,12 @@ let
           user = "ollama";
           image = "$IMAGE";
         };
-        users.users.ollama.uid = 27002;
+        users.groups.ollama = { };
+        users.users.ollama = {
+          isSystemUser = true;
+          uid = 27002;
+          group = "ollama";
+        };
       }
     ];
   };
@@ -159,10 +164,18 @@ stubify "$SCRIPT" "$WORK/pull.sh"
 #   pull_fail           exists => `podman pull` exits 1
 #   pull_attempts       exists => pull counter: fails while count < 3, then
 #                       succeeds (exercises the in-script retry loop)
-#   digests_out         exists => printed by `podman images --digests ...`
+#   digests_out         exists => printed by `podman images --digests ...` as
+#                       `<image id> <manifest digest>` lines
 #   local/<enc ref>     empty file => `podman image exists <ref>` succeeds
 #   ids/<enc ref>       exists => `podman image inspect --format {{.Id}}`
 #                       prints its contents
+#   role_down           exists => role unit is inactive (boot, queued behind
+#                       this unit)
+#   role_failed         exists => role unit ActiveState=failed
+#   role_auto_restart   exists => role unit ActiveState=activating,
+#                       SubState=auto-restart (Restart=on-failure armed)
+#   restart_fail        exists => `systemctl try-restart` exits 1
+#   tag_fail            exists => `podman tag` exits 1 without persisting state
 # Encoded ref: slashes -> %. Every stub invocation appends one line to
 # $CALLS; the systemctl stub logs to $CALLS_SYSTEMCTL with argv boundaries.
 cat > "$STUB/podman" <<'STUB'
@@ -172,7 +185,10 @@ enc() { printf '%s\n' "${1//\//%}"; }
 log() { printf 'podman %s\n' "$*" >> "$CALLS"; }
 case "$1" in
   pull)
-    log pull "$2"
+    # Log the FULL argv (subcommand, --quiet, and the image reference), not
+    # just the first flag: the happy-path assertion pins the exact pull
+    # command line.
+    log "$@"
     if [ -f "$WORK/pull_attempts" ]; then
       n=$(cat "$WORK/pull_attempts"); n=$((n + 1))
       echo "$n" > "$WORK/pull_attempts"
@@ -183,11 +199,13 @@ case "$1" in
     exit 0 ;;
   images)
     log images "$*"
-    # Only the --digests --format '{{.Digest}}' form is used by the script.
-    # Pin the exact flag form, so reverting to a `{{.Id}}` comparison fails
-    # here instead of passing on a stub that answers any question with the
-    # answer the test wanted.
-    if [ "$2 $3 $4" != "--digests --format {{.Digest}}" ]; then
+    # Only the --digests --format '{{.ID}} {{.Digest}}' form is used by the
+    # script: the listing must carry the image id so the offline digest
+    # fallback can publish under the local tag. Pin the exact flag form, so
+    # reverting to a `{{.Id}}` comparison or dropping the id column fails here
+    # instead of passing on a stub that answers any question with the answer
+    # the test wanted.
+    if [ "$2 $3 $4" != "--digests --format {{.ID}} {{.Digest}}" ]; then
       printf 'unexpected images args: %s\n' "$*" >> "$WORK/error.log"
       exit 1
     fi
@@ -211,6 +229,12 @@ case "$1" in
     esac ;;
   tag)
     log tag "$2" "$3"
+    [ -f "$WORK/tag_fail" ] && exit 1
+    # Real podman persists the tag: the local tag now exists and resolves to
+    # the tagged id, so a later run in the same test sees previousId ==
+    # pinnedId exactly as a second unit run would.
+    : > "$WORK/local/$(enc "$3")"
+    printf '%s\n' "$2" > "$WORK/ids/$(enc "$3")"
     exit 0 ;;
   *)
     # A subcommand the script has no business calling. Record it and fail
@@ -233,9 +257,11 @@ cat > "$STUB/systemctl" <<'STUB'
 # verification, not the restart request itself.
 case "$1" in
   is-active)
-    # Default: the role unit is running. $WORK/role_down models a boot where
-    # it is still queued behind this unit.
-    [ -f "$WORK/role_down" ] && exit 1
+    # Realistic: failed and auto-restart units are not active, and a boot-time
+    # queued unit is inactive too.
+    if [ -f "$WORK/role_down" ] || [ -f "$WORK/role_failed" ] || [ -f "$WORK/role_auto_restart" ]; then
+      exit 1
+    fi
     exit 0 ;;
   show)
     prop=""
@@ -243,8 +269,14 @@ case "$1" in
     case "$prop" in
       ActiveState)
         if [ -f "$WORK/role_failed" ]; then echo failed
+        elif [ -f "$WORK/role_auto_restart" ]; then echo activating
         elif [ -f "$WORK/role_down" ]; then echo inactive
         else echo active; fi ;;
+      SubState)
+        if [ -f "$WORK/role_auto_restart" ]; then echo auto-restart
+        elif [ -f "$WORK/role_failed" ]; then echo failed
+        elif [ -f "$WORK/role_down" ]; then echo dead
+        else echo running; fi ;;
       ExecMainStartTimestamp)
         # The timestamp must CHANGE when a restart is issued, or the script's
         # verification cannot tell the new instance from the old one still
@@ -298,7 +330,8 @@ reset() {
   : > "$CALLS"; : > "$CALLS_SYSTEMCTL"; rm -f "$WORK/error.log"
   # Every scenario state file must be wiped, or one case leaks into the next.
   rm -f "$WORK/pull_fail" "$WORK/pull_attempts" "$WORK/digests_out"
-  rm -f "$WORK/role_down" "$WORK/role_failed" "$WORK/restart_fail" "$WORK/restart_count"
+  rm -f "$WORK/role_down" "$WORK/role_failed" "$WORK/role_auto_restart"
+  rm -f "$WORK/restart_fail" "$WORK/restart_count" "$WORK/tag_fail"
   rm -rf "$LOCALDIR" "$IDSDIR" "$STATE"
   mkdir -p "$LOCALDIR" "$IDSDIR" "$STATE"
 }
@@ -365,20 +398,20 @@ printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
 run_script "$IMAGE" "$DIGEST"
 expect_eq "exit code" 0 "$RC"
 expect_eq "pull calls" 1 "$(stub_calls "podman pull")"
+expect_eq "pull command" "podman pull --quiet $IMAGE" "$(grep '^podman pull ' "$CALLS")"
 expect_eq "tag by image id" "podman tag $PINNED_ID $LOCAL_IMAGE" "$(grep '^podman tag ' "$CALLS")"
 expect_eq "marker completed" "$PINNED_ID" "$(marker_content)"
 expect_eq "restart command" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
 if [ ! -f "$WORK/error.log" ]; then ok "no unexpected stub calls"; else fail "unexpected stub calls"; cat "$WORK/error.log"; fi
 
-echo "--- 2) registry down, manifest digest already local: succeed ---"
+echo "--- 2) registry down, manifest digest already local: succeed via digest listing ---"
+# The digest listing is the ONLY evidence the bytes are local: the exact image
+# reference is not in the stub's local set and has no inspect id. The fallback
+# must resolve the image id from `<id> <digest>` and publish THAT id under the
+# constant local tag.
 reset
 touch "$WORK/pull_fail"
-printf '%s\n' "$DIGEST" > "$WORK/digests_out"
-# The digest fallback proved the BYTES are local; the publish step still needs
-# `podman image exists` to answer yes for the reference, so the stub must
-# carry the ref in its local set too.
-touch "$LOCALDIR/$(enc_ref "$IMAGE")"
-printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+printf '%s %s\n' "$PINNED_ID" "$DIGEST" > "$WORK/digests_out"
 run_script "$IMAGE" "$DIGEST"
 expect_eq "exit code" 0 "$RC"
 if grep -qF 'pinned digest already in local storage' "$WORK/out"; then
@@ -386,24 +419,26 @@ if grep -qF 'pinned digest already in local storage' "$WORK/out"; then
 else
   fail "stdout does not report the digest fallback"; sed 's/^/  | /' "$WORK/out"
 fi
-expect_eq "tag published" "podman tag $PINNED_ID $LOCAL_IMAGE" "$(grep '^podman tag ' "$CALLS")"
+expect_eq "tag published from digest listing id" "podman tag $PINNED_ID $LOCAL_IMAGE" "$(grep '^podman tag ' "$CALLS")"
 expect_eq "restart issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
 
 echo "--- 3) a config id must NOT satisfy the digest fallback ---"
-# halogen's 2026-12-03 {{.Id}} confusion, in its NEGATIVE half: the local
-# image list holds the config digest, which is a different hash from the
-# pinned manifest digest, so an exact whole-line match against
-# CRUCIBLE_DIGEST must not fire the fallback.
+# halogen's 2026-12-03 {{.Id}} confusion, in its NEGATIVE half: the digest
+# listing carries config-id shapes — a config id in the digest column AND the
+# pinned manifest digest in the id column — so a config id never matches the
+# manifest column and a manifest digest is only matched in the digest field.
 #
 # This case alone cannot detect a switch to {{.Id}}: the stub pins the exact
 # argv, so a {{.Id}} query is rejected, the fallback does not fire, and the
 # case would still see exit 1. What catches that regression is the pair around
-# it — case 2's positive path (the real manifest digest succeeds) and the
-# stub's exact-argv pin on `--digests --format {{.Digest}}`, which trips
-# error.log the moment another format is asked for.
+# it — case 2's positive path (the real manifest digest succeeds and resolves
+# the id) and the stub's exact-argv pin on
+# `--digests --format {{.ID}} {{.Digest}}`, which trips error.log the moment
+# another format is asked for.
 reset
 touch "$WORK/pull_fail"
-printf '%s\n' "$PINNED_ID" > "$WORK/digests_out"   # config-id shape, not $DIGEST
+printf '%s %s\n' "$PINNED_ID" "$PINNED_ID" > "$WORK/digests_out"
+printf '%s %s\n' "$DIGEST" "$PINNED_ID" >> "$WORK/digests_out"
 run_script "$IMAGE" "$DIGEST"
 expect_eq "exit code" 1 "$RC"
 if grep -qF 'not available locally' "$WORK/err"; then
@@ -450,10 +485,11 @@ else
   fail "expected the exists checks to run"
 fi
 if grep -q '^podman tag ' "$CALLS"; then
-  ok "tag re-published (idempotent)"
+  fail "the skip path must not move the tag"
 else
-  fail "expected the idempotent re-tag"
+  ok "no tag moved on the skip path"
 fi
+expect_eq "marker unchanged" "$PINNED_ID" "$(marker_content)"
 expect_eq "no restart" "<none>" "$(systemctl_argv)"
 
 echo "--- 7) marker says pending: failed hand-off recovery restarts anyway ---"
@@ -499,10 +535,11 @@ run_script "$IMAGE" "$DIGEST"
 expect_eq "exit code" 1 "$RC"
 expect_eq "marker still pending" "pending:$PINNED_ID" "$(marker_content)"
 expect_eq "restart was issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
-if grep -qF 'hand-off left pending' "$WORK/err"; then
-  ok "stderr explains the pending hand-off"
+if grep -qF 'hand-off left pending' "$WORK/err" \
+  && ! grep -qF 'not confirmed active within' "$WORK/err"; then
+  ok "stderr reports the failed unit, not a timeout"
 else
-  fail "stderr lacks the pending explanation"; sed 's/^/  ! /' "$WORK/err"
+  fail "stderr does not report the failed-unit hand-off"; sed 's/^/  ! /' "$WORK/err"
 fi
 
 echo "--- 10) boot: role unit not running yet: no wait, marker completed ---"
@@ -523,6 +560,146 @@ run_script "$IMAGE" "$DIGEST"
 expect_eq "exit code" 0 "$RC"
 expect_eq "marker completed" "$PINNED_ID" "$(marker_content)"
 expect_eq "restart issued once" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+
+echo "--- 11) restart lands in auto-restart: failed hand-off, marker pending, no timeout wait ---"
+# Restart=on-failure keeps a failed role unit in `activating` with
+# SubState=auto-restart while it waits out RestartSec. That is a failed
+# hand-off, not a slow one: the script must fail immediately and leave
+# `pending:` instead of sleeping until the 240 s hand-off timeout.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf 'pending:%s\n' "$PINNED_ID" > "$STATE/published-image-id"
+touch "$WORK/role_auto_restart"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "exit code" 1 "$RC"
+expect_eq "marker still pending" "pending:$PINNED_ID" "$(marker_content)"
+expect_eq "restart was issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+if grep -qF 'hand-off left pending' "$WORK/err" && ! grep -qF 'not confirmed active within' "$WORK/err"; then
+  ok "stderr reports a failed hand-off (auto-restart), not a timeout"
+else
+  fail "stderr does not report the auto-restart hand-off failure"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 12) try-restart fails: marker stays pending, exit 1 ---"
+# A restart that cannot even be enqueued is a failed hand-off: the pending
+# marker must survive so the next run re-issues the restart, and the failure
+# must surface as its own message, not only later as a verification timeout.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf 'pending:%s\n' "$PINNED_ID" > "$STATE/published-image-id"
+touch "$WORK/restart_fail"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "exit code" 1 "$RC"
+expect_eq "marker still pending" "pending:$PINNED_ID" "$(marker_content)"
+expect_eq "restart was issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+if grep -qF 'restart of crucible.service failed' "$WORK/err"; then
+  ok "stderr reports the failed restart command"
+else
+  fail "stderr lacks the restart-command failure"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 13) pending marker write failure: refuse hand-off before tag, both runs ---"
+# The pending marker is the only evidence that a hand-off is owed, and it is
+# written BEFORE the tag moves. If it cannot be written, the tag must not
+# move and the run must fail: with the tag published first, a failed marker
+# write left the next run seeing previousId == pinnedId and no readable
+# marker, so it skipped as already handed off. Run twice and require both
+# runs to refuse.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+# A directory where the marker file belongs: `cat` cannot read it and writes
+# into it fail, so the pending write cannot succeed on either run.
+mkdir -p "$STATE/published-image-id"
+
+run_script "$IMAGE" "$DIGEST"
+expect_eq "run 1 exit code" 1 "$RC"
+expect_eq "run 1 no tag moved" 0 "$(stub_calls "podman tag")"
+expect_eq "run 1 no restart" "<none>" "$(systemctl_argv)"
+if grep -qF 'refusing hand-off' "$WORK/err" && grep -qF 'no tag moved' "$WORK/err"; then
+  ok "run 1 stderr explains the refused hand-off"
+else
+  fail "run 1 stderr lacks the hand-off refusal"; sed 's/^/  ! /' "$WORK/err"
+fi
+if [ -d "$STATE/published-image-id" ] && [ ! -e "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")" ]; then
+  ok "run 1 left the marker path unwritten and the local tag absent"
+else
+  fail "run 1 changed marker/tag state despite refusing the hand-off"
+fi
+
+run_script "$IMAGE" "$DIGEST"
+expect_eq "run 2 exit code" 1 "$RC"
+expect_eq "run 2 no tag moved" 0 "$(stub_calls "podman tag")"
+expect_eq "run 2 no restart" "<none>" "$(systemctl_argv)"
+if grep -qF 'refusing hand-off' "$WORK/err"; then
+  ok "run 2 stderr explains the refused hand-off"
+else
+  fail "run 2 stderr lacks the hand-off refusal"; sed 's/^/  ! /' "$WORK/err"
+fi
+if [ -d "$STATE/published-image-id" ]; then
+  ok "run 2 did not skip as already handed off (still refusing)"
+else
+  fail "run 2 replaced the unreadable marker path"
+fi
+
+echo "--- 14) tag failure after pending marker: stays pending, retry re-tags ---"
+# The pending marker is written before the tag moves. If `podman tag` fails,
+# the marker stays pending and the next run must re-enter the hand-off and
+# re-attempt the tag rather than skip as completed.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$WORK/tag_fail"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "run 1 exit code" 1 "$RC"
+expect_eq "run 1 marker pending" "pending:$PINNED_ID" "$(marker_content)"
+expect_eq "run 1 tag attempted" 1 "$(stub_calls "podman tag")"
+expect_eq "run 1 no restart" "<none>" "$(systemctl_argv)"
+if grep -qF 'could not tag' "$WORK/err"; then
+  ok "run 1 stderr reports the tag failure"
+else
+  fail "run 1 stderr lacks the tag failure"; sed 's/^/  ! /' "$WORK/err"
+fi
+run_script "$IMAGE" "$DIGEST"
+expect_eq "run 2 exit code" 1 "$RC"
+expect_eq "run 2 marker still pending" "pending:$PINNED_ID" "$(marker_content)"
+expect_eq "run 2 re-attempted the tag" 1 "$(stub_calls "podman tag")"
+expect_eq "run 2 no restart" "<none>" "$(systemctl_argv)"
+rm -f "$WORK/tag_fail"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "run 3 exit code" 0 "$RC"
+expect_eq "run 3 tag persisted" "podman tag $PINNED_ID $LOCAL_IMAGE" "$(grep '^podman tag ' "$CALLS")"
+expect_eq "run 3 marker completed" "$PINNED_ID" "$(marker_content)"
+expect_eq "run 3 restart issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+
+echo "--- 15) absent marker with current local tag: skip as already handed off ---"
+# Pre-marker/upgraded hosts have the local tag already current but no marker;
+# that state must keep the existing skip semantics and leave everything alone.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$LOCAL_IMAGE")"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "exit code" 0 "$RC"
+expect_eq "marker remains absent" "<absent>" "$(marker_content)"
+if grep -q '^podman tag ' "$CALLS"; then
+  fail "absent-marker skip must not move the tag"
+else
+  ok "no tag moved on the absent-marker skip path"
+fi
+expect_eq "no restart" "<none>" "$(systemctl_argv)"
+if grep -qF 'already names' "$WORK/out" && grep -qF 'server left alone' "$WORK/out"; then
+  ok "stdout reports the already-handed-off skip"
+else
+  fail "stdout lacks the already-handed-off skip report"; sed 's/^/  | /' "$WORK/out"
+fi
 
 echo "--- the rootless drop targets the declared service user ---"
 if [ "$(stub_calls "runuser")" -ge 1 ]; then

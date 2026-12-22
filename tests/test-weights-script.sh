@@ -20,7 +20,29 @@
 #   - an empty or truncated marker must not abort the run (`read -r` on an
 #     empty file returns non-zero, fatal under `set -e`);
 #   - the hand-off restart is verified: a failed restart fails the run and
-#     leaves the metric at `failed`, never `complete`.
+#     leaves the metric at `failed`, never `complete`;
+#   - a failed restart is retried: the flip already moved `current`, so a
+#     restart-completion marker (not just active + complete) gates the no-op
+#     exit, or the retry would never restart the server;
+#   - a stale-marked tree (wrong repo/excl) is a partial and is removed, never
+#     counted as a rollback candidate that can evict a complete older tree;
+#   - a restart retry skips the pre-flip prune: the server is still on an older
+#     complete tree, so the pre-flip prune (which protects only the flipped
+#     target) must not delete that rollback material before the restart is
+#     verified;
+#   - a stale restart-completion marker is invalidated before any non-no-op
+#     run: a marker from an earlier successful restart of the same revision
+#     must not authorize a no-op after a re-fetch with a stale tree marker and
+#     a failed restart (case 17);
+#   - the pre-flip prune protects the last verified-restart tree (the revision
+#     in the restart marker), so a fetch on a path where that tree is older
+#     than `active` cannot delete rollback material the running server may
+#     still be bound to (case 18);
+#   - an unsafe revision in the intent ('feature/x', '../x') is refused before
+#     any fetch or restart (case 19);
+#   - an inactive/masked role unit is not try-restarted or required to become
+#     active: the flip, prune, marker and complete metric still succeed, with
+#     zero try-restart calls (case 20).
 #
 # Nothing here needs root, network, or a GPU. The stubs are shell scripts
 # that log their argv and obey scenario state files under $WORK; the script
@@ -65,6 +87,7 @@ REV_C="$(printf 'c%.0s' $(seq 40))"
 # Must match the marker grammar in nixos/module.nix; pinned by the cases
 # below, so a grammar change has to update this file too.
 MARKER_NAME=".crucible-weights-complete"
+RESTART_MARKER_NAME=".crucible-restart-ok"
 expected_marker() { printf 'rev=%s|repo=%s|excl=\n' "$1" "$REPO_ID"; }
 
 # --- render and build the real script ---------------------------------------
@@ -173,13 +196,13 @@ STUB
 cat > "$STUB/systemctl" <<'STUB'
 #!/usr/bin/env bash
 # Record argv BOUNDARIES, not a joined string. try-restart obeys restart_fail;
-# is-active always succeeds (the weights script checks it after every restart).
+# is-active succeeds unless role_inactive models an inactive/masked role unit.
 printf 'systemctl' >> "$CALLS_SYSTEMCTL"
 for _a in "$@"; do printf ' [%s]' "$_a" >> "$CALLS_SYSTEMCTL"; done
 printf '\n' >> "$CALLS_SYSTEMCTL"
 case "$1" in
   try-restart) [ -f "$WORK/restart_fail" ] && exit 1; exit 0 ;;
-  is-active) exit 0 ;;
+  is-active) [ -f "$WORK/role_inactive" ] && exit 1; exit 0 ;;
   *) printf 'unexpected systemctl call: %s\n' "$*" >> "$WORK/error.log"; exit 1 ;;
 esac
 STUB
@@ -189,7 +212,7 @@ chmod +x "$STUB/hf" "$STUB/systemctl"
 # --- harness -----------------------------------------------------------------
 reset() {
   : > "$CALLS"; : > "$CALLS_SYSTEMCTL"; rm -f "$WORK/error.log"
-  rm -f "$WORK/hf_fail" "$WORK/restart_fail" "$WORK/intent_move"
+  rm -f "$WORK/hf_fail" "$WORK/restart_fail" "$WORK/intent_move" "$WORK/role_inactive"
   rm -rf "$MODELS" "$METRICS"
   mkdir -p "$MODELS"
   write_intent "$PROFILE" "$REV_A"
@@ -246,9 +269,35 @@ marker_of() { # rev -> marker content or <absent>
   fi
 }
 
+restart_marker_of() { # -> revision recorded as restarted, or <absent>
+  if [ -r "$PROFILE_DIR/$RESTART_MARKER_NAME" ]; then
+    head -n 1 "$PROFILE_DIR/$RESTART_MARKER_NAME"
+  else
+    echo "<absent>"
+  fi
+}
+
 metric_state() {
   if [ -r "$METRICS/crucible-weights.prom" ]; then
     sed -nE 's/.*state="([a-z]+)".*/\1/p' "$METRICS/crucible-weights.prom" | head -1
+  else
+    echo "<none>"
+  fi
+}
+
+metric_desired_revision() {
+  if [ -r "$METRICS/crucible-weights.prom" ]; then
+    sed -n 's/^crucible_weights_desired_revision_info{revision="\([^"]*\)"} 1$/\1/p' \
+      "$METRICS/crucible-weights.prom" | head -1
+  else
+    echo "<none>"
+  fi
+}
+
+metric_current_revision() {
+  if [ -r "$METRICS/crucible-weights.prom" ]; then
+    sed -n 's/^crucible_weights_current_revision_info{revision="\([^"]*\)"} 1$/\1/p' \
+      "$METRICS/crucible-weights.prom" | head -1
   else
     echo "<none>"
   fi
@@ -265,7 +314,7 @@ expect_eq "hf called once" 1 "$(hf_calls)"
 expect_eq "hf argv" "hf download $REPO_ID --revision $REV_A --local-dir $PROFILE_DIR/versions/$REV_A" "$(cat "$CALLS")"
 expect_eq "marker content" "$(expected_marker "$REV_A")" "$(marker_of "$REV_A")"
 expect_eq "current -> fetched tree" "$REV_A" "$(current_target)"
-expect_eq "restart command" "systemctl [try-restart] [crucible.service]" "$(cat "$CALLS_SYSTEMCTL" | head -1)"
+expect_eq "restart command" "systemctl [try-restart] [crucible.service]" "$(grep 'try-restart' "$CALLS_SYSTEMCTL" | head -1)"
 expect_eq "metric state" "complete" "$(metric_state)"
 if [ ! -f "$WORK/error.log" ]; then ok "no unexpected stub calls"; else fail "unexpected stub calls"; cat "$WORK/error.log"; fi
 
@@ -394,6 +443,8 @@ run_script
 if [ "$RC" -eq 0 ]; then fail "a mid-run intent change exited 0"; else ok "mid-run intent change exits non-zero (rc=$RC)"; fi
 expect_eq "current -> the revision that was fetched" "$REV_A" "$(current_target)"
 expect_eq "metric state" "pending" "$(metric_state)"
+expect_eq "metric desired revision is the new intent" "$REV_B" "$(metric_desired_revision)"
+expect_eq "metric current revision is the fetched one" "$REV_A" "$(metric_current_revision)"
 if grep -qF 'requeueing' "$WORK/err"; then
   ok "stderr explains the requeue"
 else
@@ -407,6 +458,188 @@ run_script
 expect_eq "exit code" 1 "$RC"
 expect_eq "no fetch" 0 "$(hf_calls)"
 expect_eq "no restart" 0 "$(restart_calls)"
+
+echo "--- 14) restart retry: a failed restart is retried, not skipped as complete ---"
+# The flip happens before the restart, so after a failed restart the live tree
+# is already active and complete. Without the restart-completion marker the
+# next run took the no-op path and never re-issued the restart at all.
+reset
+touch "$WORK/restart_fail"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a failed restart exited 0"; else ok "first run fails on the restart (rc=$RC)"; fi
+expect_eq "first run fetched once" 1 "$(hf_calls)"
+rm -f "$WORK/restart_fail"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "no additional fetch on retry" 1 "$(hf_calls)"
+if [ "$(restart_calls)" -ge 2 ]; then
+  ok "restart issued again on retry ($(restart_calls) total)"
+else
+  fail "retry skipped the restart (only $(restart_calls) call)"
+fi
+expect_eq "metric state" "complete" "$(metric_state)"
+expect_eq "restart marker records the revision" "$REV_A" "$(restart_marker_of)"
+
+echo "--- 15) prune: a stale-marked tree is a partial, never a rollback candidate ---"
+# versionsToKeep=2 => one older tree survives a flip. Seed an older COMPLETE
+# REV_A (matching marker) and a NEWER REV_B whose marker names another repo
+# and exclusion set. A non-empty marker alone is not rollback material: the
+# stale-marked tree must be removed outright and must not evict REV_A.
+reset
+write_intent "$PROFILE" "$REV_C"
+seed_tree "$REV_A" "$(expected_marker "$REV_A")" "2020-01-01 00:00:00"
+seed_tree "$REV_B" "rev=$REV_B|repo=other/Repo|excl=stale" "2030-01-01 00:00:00"
+ln -sfn "$PROFILE_DIR/versions/$REV_A" "$PROFILE_DIR/current"
+run_script
+expect_eq "exit code" 0 "$RC"
+if [ ! -d "$PROFILE_DIR/versions/$REV_B" ]; then
+  ok "stale-marked tree removed"
+else
+  fail "the stale-marked tree was treated as rollback material"
+fi
+if [ -d "$PROFILE_DIR/versions/$REV_A" ]; then
+  ok "older COMPLETE tree retained as rollback material"
+else
+  fail "the older complete tree was evicted by the newer stale-marked tree"
+fi
+expect_eq "current -> newest intent" "$REV_C" "$(current_target)"
+expect_eq "metric state" "complete" "$(metric_state)"
+
+echo "--- 16) restart retry must not pre-prune the tree the old server is bound to ---"
+# versionsToKeep=2 => one older tree survives. After a flip to REV_C, a failed
+# restart leaves `current` on REV_C while the still-running server is bound to
+# an older complete tree. The retry skips the fetch (active IS the complete
+# target), so a pre-flip prune would protect only `$active` = REV_C and, with
+# keep=1, delete the older rollback tree the server may still be running on
+# (REV_B here; newer REV_A survives either way). The pre-flip prune must be
+# skipped on the restart-retry path; the post-flip prune may then enforce
+# retention after the restart is verified.
+reset
+write_intent "$PROFILE" "$REV_C"
+seed_tree "$REV_C" "$(expected_marker "$REV_C")"
+seed_tree "$REV_A" "$(expected_marker "$REV_A")" "2030-01-01 00:00:00"
+seed_tree "$REV_B" "$(expected_marker "$REV_B")" "2020-01-01 00:00:00"
+ln -sfn "$PROFILE_DIR/versions/$REV_C" "$PROFILE_DIR/current"
+touch "$WORK/restart_fail"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a failed restart exited 0"; else ok "failed restart exits non-zero (rc=$RC)"; fi
+expect_eq "no fetch on the restart retry" 0 "$(hf_calls)"
+expect_eq "current remains the flipped target" "$REV_C" "$(current_target)"
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+expect_eq "restart marker not recorded while the restart fails" "<absent>" "$(restart_marker_of)"
+if [ -d "$PROFILE_DIR/versions/$REV_B" ]; then
+  ok "older tree the running server may be bound to survived the retry"
+else
+  fail "the retry's pre-flip prune deleted the older rollback tree"
+fi
+if [ -d "$PROFILE_DIR/versions/$REV_A" ]; then
+  ok "newer rollback candidate survived the retry"
+else
+  fail "the newer rollback candidate was pruned on the retry"
+fi
+rm -f "$WORK/restart_fail"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "still no fetch" 0 "$(hf_calls)"
+expect_eq "metric state" "complete" "$(metric_state)"
+expect_eq "current -> the verified target" "$REV_C" "$(current_target)"
+expect_eq "restart marker records the revision" "$REV_C" "$(restart_marker_of)"
+if [ -d "$PROFILE_DIR/versions/$REV_A" ] && [ ! -d "$PROFILE_DIR/versions/$REV_B" ]; then
+  ok "post-flip prune enforced retention after the verified restart"
+else
+  fail "post-flip prune did not enforce retention after the restart"
+fi
+
+echo "--- 17) stale restart marker is invalidated: no wrong no-op after refetch + failed restart ---"
+# A marker from an earlier successful restart of REV_A must not authorize a
+# skip when the live tree's marker is stale (re-fetch needed) and the restart
+# then fails. The marker is removed before the fetch, so run 2 retries the
+# restart instead of treating the revision as already-restarted.
+reset
+seed_tree "$REV_A" "rev=$REV_A|repo=$REPO_ID|excl=old"
+ln -sfn "$PROFILE_DIR/versions/$REV_A" "$PROFILE_DIR/current"
+printf '%s\n' "$REV_A" > "$PROFILE_DIR/$RESTART_MARKER_NAME"
+write_intent "$PROFILE" "$REV_A"
+touch "$WORK/restart_fail"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a stale restart marker allowed a wrong no-op"; else ok "run 1 fails on the restart (rc=$RC)"; fi
+expect_eq "one fetch (stale tree marker rewritten)" 1 "$(hf_calls)"
+expect_eq "marker rewritten" "$(expected_marker "$REV_A")" "$(marker_of "$REV_A")"
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+expect_eq "stale restart marker invalidated" "<absent>" "$(restart_marker_of)"
+rm -f "$WORK/restart_fail"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "no extra fetch on retry" 1 "$(hf_calls)"
+if [ "$(restart_calls)" -ge 2 ]; then
+  ok "restart retried after invalidation ($(restart_calls) total)"
+else
+  fail "retry skipped the restart (only $(restart_calls) call)"
+fi
+expect_eq "metric state" "complete" "$(metric_state)"
+expect_eq "restart marker records the revision" "$REV_A" "$(restart_marker_of)"
+
+echo "--- 18) pre-flip prune protects the last verified-restart tree ---"
+# versionsToKeep=2 (keep=1). The server's last verified-restart tree is REV_B
+# (older mtime), `current` points at REV_C after a later failed restart (so the
+# marker for B was kept, not invalidated: the target revision differs), and
+# REV_C's tree marker is stale, so needFetch=1 and the pre-flip prune runs.
+# Without protecting the restart marker's revision, the newer complete REV_A
+# would be kept and REV_B deleted even though it is the last tree the running
+# server was verified on.
+reset
+write_intent "$PROFILE" "$REV_C"
+seed_tree "$REV_A" "$(expected_marker "$REV_A")" "2030-01-01 00:00:00"
+seed_tree "$REV_B" "$(expected_marker "$REV_B")" "2020-01-01 00:00:00"
+seed_tree "$REV_C" "rev=$REV_C|repo=$REPO_ID|excl=stale"
+ln -sfn "$PROFILE_DIR/versions/$REV_C" "$PROFILE_DIR/current"
+printf '%s\n' "$REV_B" > "$PROFILE_DIR/$RESTART_MARKER_NAME"
+touch "$WORK/restart_fail"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a failed restart exited 0"; else ok "failed restart exits non-zero (rc=$RC)"; fi
+expect_eq "one fetch (stale tree marker)" 1 "$(hf_calls)"
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+expect_eq "restart marker preserved for the last verified tree" "$REV_B" "$(restart_marker_of)"
+if [ -d "$PROFILE_DIR/versions/$REV_B" ]; then
+  ok "last verified-restart tree survived the pre-flip prune"
+else
+  fail "the pre-flip prune deleted the last verified-restart tree"
+fi
+
+echo "--- 19) unsafe revision in the intent: refuse before fetch or restart ---"
+for badrev in "feature/x" "../x"; do
+  reset
+  write_intent "$PROFILE" "$badrev"
+  run_script
+  expect_eq "unsafe '$badrev': exit code" 1 "$RC"
+  expect_eq "unsafe '$badrev': no fetch" 0 "$(hf_calls)"
+  expect_eq "unsafe '$badrev': no restart" 0 "$(restart_calls)"
+  if [ "$(current_target)" = "<none>" ]; then
+    ok "unsafe '$badrev': current untouched"
+  else
+    fail "unsafe '$badrev': current changed to $(current_target)"
+  fi
+done
+
+echo "--- 20) inactive/masked role unit: skip restart, still flip/prune/mark/complete ---"
+# is-active fails (unit inactive or masked). The sync must not call
+# try-restart or require the unit to become active; the flip is safe and the
+# next unit start will run current. Completion metric and restart marker still
+# record the revision.
+reset
+touch "$WORK/role_inactive"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "fetch happened once" 1 "$(hf_calls)"
+expect_eq "current -> fetched tree" "$REV_A" "$(current_target)"
+expect_eq "zero try-restart calls" 0 "$(restart_calls)"
+expect_eq "metric state" "complete" "$(metric_state)"
+expect_eq "restart marker records the revision" "$REV_A" "$(restart_marker_of)"
+if grep -qF 'no active server unit' "$WORK/out"; then
+  ok "stdout reports the skipped restart"
+else
+  fail "stdout lacks the skipped-restart report"; sed 's/^/  | /' "$WORK/out"
+fi
 
 echo
 if [ -f "$WORK/error.log" ]; then

@@ -13,10 +13,16 @@
 #                                                     set a catalog entry; a ref is
 #                                                     resolved to a commit sha
 #
+# --set-profile rewrites nixos/profiles.json through `jq --indent 2`, which
+# normalizes the layout of the shipped compact catalog; the first write can
+# therefore show formatting-only churn in the diff alongside the change.
+#
 # --check exit codes:
 #   0  every pin was verified current
 #   1  a pin is stale or unresolvable (the registry answered definitively)
-#   2  nothing stale, but at least one pin could not be verified
+#   2  nothing stale, but at least one pin could not be verified — including
+#      a bare (mutable) image tag or a resolvable branch/tag profile revision:
+#      each resolves, but neither can be verified current
 #   3  usage or tooling error
 # An unreachable upstream is never reported as STALE: only a definitive answer
 # from the registry marks a pin bad. --check writes nothing.
@@ -156,27 +162,42 @@ ghcr_digest() {
   return 0
 }
 
-# ls_remote_sha <owner/repo> <ref...>: first matching sha in $LS_REMOTE_SHA,
-# git's exit code in $LS_REMOTE_RC. An empty $LS_REMOTE_SHA with rc 0 means the
-# repository answered and none of those refs exist.
-LS_REMOTE_SHA=""
+# resolve_ref <owner/repo> <name>: resolve a branch or tag name to a COMMIT
+# sha in $RESOLVED_SHA, git's exit code in $LS_REMOTE_RC. An empty
+# $RESOLVED_SHA with rc 0 means the repository answered and no such branch or
+# tag exists. A branch of that name wins over a tag of the same name. An
+# annotated tag's own ref sha is a tag object, not a commit, so the peeled
+# `refs/tags/<name>^{}` line is preferred; a lightweight tag has no peeled
+# line and already names a commit.
+RESOLVED_SHA=""
 LS_REMOTE_RC=0
 
-ls_remote_sha() {
-  local repo="$1" rc=0 out
+resolve_ref() {
+  local repo="$1" name="$2" rc=0 out head_sha tag_sha peeled_sha
   work_dir
   : > "$WORK/ls-remote.err"
   out="$(GIT_TERMINAL_PROMPT=0 timeout "$LS_REMOTE_TIMEOUT" \
-    git ls-remote "${HF_GIT}/${repo}" "${@:2}" 2>"$WORK/ls-remote.err")" || rc=$?
+    git ls-remote "${HF_GIT}/${repo}" \
+      "refs/heads/${name}" "refs/tags/${name}" "refs/tags/${name}^{}" \
+      2>"$WORK/ls-remote.err")" || rc=$?
   LS_REMOTE_RC=$rc
-  LS_REMOTE_SHA=""
+  RESOLVED_SHA=""
   if [ "$rc" -eq 0 ]; then
-    LS_REMOTE_SHA="$(printf '%s\n' "$out" | awk 'NF >= 2 {print $1; exit}')"
+    head_sha="$(printf '%s\n' "$out" | awk -v r="refs/heads/${name}" '$2 == r {print $1; exit}')"
+    tag_sha="$(printf '%s\n' "$out" | awk -v r="refs/tags/${name}" '$2 == r {print $1; exit}')"
+    peeled_sha="$(printf '%s\n' "$out" | awk -v r="refs/tags/${name}^{}" '$2 == r {print $1; exit}')"
+    if [ -n "$head_sha" ]; then
+      RESOLVED_SHA="$head_sha"
+    elif [ -n "$peeled_sha" ]; then
+      RESOLVED_SHA="$peeled_sha"
+    else
+      RESOLVED_SHA="$tag_sha"
+    fi
   fi
   return 0
 }
 
-# hf_head_sha <owner/repo>: the sha of the repository's main branch in
+# hf_head_sha <owner/repo>: the sha of the repository's default branch in
 # $HF_HEAD_SHA, with the HTTP status and curl code in $HF_HEAD_STATUS/$HF_HEAD_RC.
 HF_HEAD_SHA=""
 HF_HEAD_STATUS=""
@@ -229,24 +250,30 @@ usage: scripts/bump-crucible.sh --check
   --check             verify that every pin in nixos/module.nix and
                       nixos/profiles.json resolves upstream. Read-only.
                       Exit 0 (all pins current), 1 (a pin is stale or
-                      unresolvable), 2 (something could not be verified),
-                      3 (usage or tooling error).
+                      unresolvable), 2 (something could not be verified,
+                      including a bare mutable image tag or a resolvable
+                      branch/tag profile revision), 3 (usage or tooling
+                      error).
   --image <name:tag> resolve <tag>'s manifest digest and rewrite the image
                       option default in nixos/module.nix. Only the crucible
                       image repository is accepted.
   --set-profile       set a catalog entry in nixos/profiles.json. <name> may
-                      be positional or --name. --rev defaults to the
-                      repository's main branch; a branch, tag, or full sha is
-                      resolved to a commit sha before it is written. An
+                      be positional or --name. An omitted --rev uses the
+                      repository's default branch via the Hugging Face API;
+                      an explicit branch, tag, or full sha is resolved as
+                      such to a commit sha before it is written. An
                       unresolvable revision is refused rather than guessed.
+                      Rewrites through jq --indent 2, which normalizes the
+                      JSON layout; expect formatting-only churn on first use.
 USAGE
 }
 
 check_image() {
   local pinned ref digest live rc=0
   # errexit is suspended inside check_all (it runs on the left of ||), so a
-  # failing image_default would leave $pinned empty and the case below would
-  # report a false ok(tag). Propagate the failure as a tooling error instead.
+  # failing image_default would leave $pinned empty and the bare-tag branch
+  # would misclassify it as an unresolvable image pin (exit 1) instead of a
+  # tooling error. Propagate the failure as a tooling error (exit 3) instead.
   pinned="$(image_default)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     exit "$rc"
@@ -275,8 +302,25 @@ check_image() {
       fi
       ;;
     *)
-      # The module allows a bare tag (mutable); there is no digest to compare.
-      echo "  ok(tag): the image default is not digest-pinned ($pinned); nothing to compare"
+      # The module allows a bare tag, but it is mutable: there is no digest
+      # pin to compare against, so even a tag that resolves cannot be called
+      # verified current. Ask the registry anyway so a missing tag is a
+      # definitive UNRESOLVABLE, and report a resolvable one as UNVERIFIED
+      # (exit 2) rather than a false ok.
+      echo "checking image pin: $pinned"
+      ghcr_digest "$pinned"
+      if [ -z "$GHCR_DIGEST" ]; then
+        if [ "$GHCR_KIND" = "definitive" ]; then
+          echo "  UNRESOLVABLE: $pinned -- $GHCR_ERR" >&2
+          CHECK_FAILED=1
+        else
+          echo "  UNVERIFIED: $pinned -- $GHCR_ERR" >&2
+          CHECK_UNVERIFIED=1
+        fi
+      else
+        echo "  UNVERIFIED: $pinned resolves to $GHCR_DIGEST, but a bare tag is mutable and not digest-pinned" >&2
+        CHECK_UNVERIFIED=1
+      fi
       ;;
   esac
   return 0
@@ -330,12 +374,16 @@ check_profiles() {
           ;;
       esac
     else
-      ls_remote_sha "$repo" "refs/heads/$rev" "refs/tags/$rev"
+      resolve_ref "$repo" "$rev"
       if [ "$LS_REMOTE_RC" -ne 0 ]; then
         echo "  UNVERIFIED: $name@$rev -- could not list $repo's refs (git rc $LS_REMOTE_RC)" >&2
         CHECK_UNVERIFIED=1
-      elif [ -n "$LS_REMOTE_SHA" ]; then
-        echo "  ok(ref): $name@$rev (head ${LS_REMOTE_SHA}) -- mutable by design"
+      elif [ -n "$RESOLVED_SHA" ]; then
+        # A branch or tag resolves, but it is mutable: like a bare image tag
+        # it can be resolved, never verified current, so report UNVERIFIED
+        # (exit 2) rather than a false ok.
+        echo "  UNVERIFIED: $name@$rev resolves to ${RESOLVED_SHA} -- mutable ref, not a pinned commit sha" >&2
+        CHECK_UNVERIFIED=1
       else
         echo "  UNRESOLVABLE: $name is pinned to $rev but $repo has no such branch or tag" >&2
         CHECK_FAILED=1
@@ -413,7 +461,7 @@ set_profile() {
         [ $# -ge 2 ] && [ -n "$2" ] || die "--repo needs a value"
         repo="$2"; shift 2 ;;
       --rev)
-        [ $# -ge 2 ] || die "--rev needs a value"
+        [ $# -ge 2 ] && [ -n "$2" ] || die "--rev needs a value"
         rev="$2"; shift 2 ;;
       --)
         shift; break ;;
@@ -463,15 +511,15 @@ set_profile() {
         printf 'bump-crucible: warning: could not verify that %s contains %s (http %s, curl rc %s); writing it as given\n' \
           "$repo" "$rev" "${HTTP_STATUS:-none}" "$CURL_RC" >&2 ;;
     esac
-  elif [ -z "$rev" ] || [ "$rev" = "main" ]; then
+  elif [ -z "$rev" ]; then
     hf_head_sha "$repo"
     resolved="$HF_HEAD_SHA"
     if ! is_sha "$resolved"; then
-      die "could not resolve the main branch of $repo to a commit sha (http ${HF_HEAD_STATUS:-none}, curl rc $HF_HEAD_RC)"
+      die "could not resolve the default branch of $repo to a commit sha (http ${HF_HEAD_STATUS:-none}, curl rc $HF_HEAD_RC)"
     fi
   else
-    ls_remote_sha "$repo" "refs/heads/$rev" "refs/tags/$rev"
-    resolved="$LS_REMOTE_SHA"
+    resolve_ref "$repo" "$rev"
+    resolved="$RESOLVED_SHA"
     if [ "$LS_REMOTE_RC" -ne 0 ]; then
       die "could not list $repo's refs to resolve '$rev' (git rc $LS_REMOTE_RC)"
     fi
