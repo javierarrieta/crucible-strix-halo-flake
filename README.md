@@ -338,10 +338,12 @@ pull-script test is stub-driven, the same discipline halogen's suite uses.
 `ollama` from this flake's locked nixpkgs and runs the pinned
 `systemd-analyze verify` over them. Because verify's exit status also fails on
 environmental noise (unrealized store paths, `Unit sysinit.target not found`),
-the gate fails only on fatal markers — `Unbalanced quoting`, `bad unit file
+the gate does not trust it: it fails when the invocation itself errors, and
+otherwise only on fatal markers — `Unbalanced quoting`, `bad unit file
 setting`, `fatal error` — and guards against verifying nothing at all (a render
 that produces no units fails the gate). It needs nothing beyond `nix` and
-`jq`: no GPU, root, or network. Run it directly:
+`jq`: no GPU, root, or network beyond what `nix` itself needs to fetch the pin
+and the pinned systemd. Run it directly:
 
 ```bash
 bash scripts/verify-units.sh

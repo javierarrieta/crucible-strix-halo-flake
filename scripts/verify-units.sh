@@ -4,8 +4,9 @@
 # Renders the crucible systemd units for `root` and `ollama` from this
 # repo's locked nixpkgs and runs the PINNED `systemd-analyze verify` over
 # them. Needs only `nix` and `jq` — no GPU, root, or network beyond what
-# nix needs to evaluate. The rendered unit files are kept (their directory
-# is printed) as evidence; the scratch render expressions are cleaned up.
+# nix needs to fetch the pin and the pinned systemd closure. The rendered
+# unit files are kept (their directory is printed) as evidence; the scratch
+# render expressions are cleaned up.
 #
 # Two hard-won lessons are baked in; do not "simplify" them away:
 #
@@ -14,8 +15,9 @@
 #    not found`), so its exit status is unusable as a verdict. We first
 #    assert the pinned systemd-analyze actually executes (otherwise this gate
 #    would verify nothing), run verify with `|| true`, capture the output,
-#    and fail ONLY on fatal markers: `Unbalanced quoting`,
-#    `bad unit file setting`, `fatal error`.
+#    fail on any nix-level `error:` line (the invocation itself did not
+#    complete — no verdict may then be rendered), and fail ONLY on fatal
+#    markers: `Unbalanced quoting`, `bad unit file setting`, `fatal error`.
 #
 # 2. Single-quoted heredoc for the render expression. The expression is nix,
 #    and bash eats `${...}` inside a double-quoted string as a parameter
@@ -33,6 +35,11 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d)"
 OUT="${CRUCIBLE_VERIFY_OUT:-$(mktemp -d)}"
 [ -d "$OUT" ] || mkdir -p "$OUT"
+# A reused evidence dir must not carry stale or foreign unit files into the
+# verify glob: the gate would otherwise report "clean" about units that no
+# longer render (or fail on files for units that are gone). Only our own
+# per-user unit-file pattern is cleared; nothing else in $OUT is touched.
+rm -f "$OUT"/root-* "$OUT"/ollama-*
 
 cleanup() {
   local rc=$?
@@ -118,6 +125,16 @@ render_user ollama
 
 out="$(nix shell "${nixpkgs_pinned}#systemd" --command systemd-analyze verify "$OUT"/* 2>&1 || true)"
 printf '%s\n' "$out"
+# A nix-level error means the verify invocation itself did not complete; a
+# verdict then would be about a run that never happened. The measured
+# tolerated-noise lines ("Unit sysinit.target not found.", "Command ... is
+# not executable") never contain "error:", so this adds no false failures.
+case "$out" in
+  *'error:'*)
+    echo "gate FAILED: the verify invocation did not complete (nix-level error above)" >&2
+    exit 1
+    ;;
+esac
 fatal="$(printf '%s\n' "$out" | grep -E 'Unbalanced quoting|bad unit file setting|fatal error' || true)"
 if [ -n "$fatal" ]; then
   echo "gate FAILED: systemd refused a generated unit (fatal markers above)" >&2

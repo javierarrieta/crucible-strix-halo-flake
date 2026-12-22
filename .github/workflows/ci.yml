@@ -19,6 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
+        with:
+          # Explicit, not assumed: every step below needs builtins.getFlake
+          # and the new nix CLI. A no-op if already the action's default.
+          extra_nix_config: |
+            experimental-features = nix-command flakes
       - name: Eval-error suite
         run: bash tests/test-eval-errors.sh
       - name: Profile-catalog suite
