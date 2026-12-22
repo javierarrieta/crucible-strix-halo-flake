@@ -74,6 +74,16 @@ let
   # section). Anything else is a routable bind and requires a key file.
   isLoopbackBind = builtins.elem cfg.bindAddress [ "127.0.0.1" "::1" "localhost" ];
 
+  # The address podman publishes on. An IPv6 literal must be bracketed in a
+  # -p spec (a bare "::1:8790:8790" does not parse as host:host:container),
+  # and "localhost" is normalised to 127.0.0.1 so the publish binds an
+  # address rather than a name whose resolution is not this module's to
+  # decide.
+  publishAddress =
+    if cfg.bindAddress == "::1" then "[::1]"
+    else if cfg.bindAddress == "localhost" then "127.0.0.1"
+    else cfg.bindAddress;
+
   # Rootless podman needs the setuid newuidmap/newgidmap: same reasoning as
   # halogen (virtualisation.podman.package bakes /run/wrappers into the
   # helper lookup).
@@ -180,14 +190,22 @@ let
   # hold the server behind it. tests/test-unit-invariance.sh pins all three.
   weightsSyncScript = pkgs.writeShellScript "crucible-weights-sync" ''
     set -eu
-    profileDir=${profileDir}
-    versionsDir=${versionsDir}
-    currentLink=${currentLink}
+    # The overrides exist so tests/test-weights-script.sh can point them at
+    # a temp tree instead of needing /etc and /var/lib (same pattern as
+    # CRUCIBLE_STATE_DIR in the pull script). On a real host the defaults are
+    # used and no override is set; the baked-in defaults keep the unit text
+    # byte-stable across revision bumps. CRUCIBLE_PROFILE_DIR replaces the
+    # whole profile directory (the one holding versions/ and current), not the
+    # models base dir it lives under.
+    profileDir=''${CRUCIBLE_PROFILE_DIR:-${profileDir}}
+    versionsDir="$profileDir/versions"
+    currentLink="$profileDir/current"
     expectedProfile=${lib.escapeShellArg cfg.modelProfile}
     repo=${lib.escapeShellArg effectiveRepo}
-    intentFile=/etc/crucible/target-revision
+    intentFile=''${CRUCIBLE_INTENT_FILE:-/etc/crucible/target-revision}
     hf=${pkgs.python3Packages.huggingface-hub}/bin/hf
     systemctl=${pkgs.systemd}/bin/systemctl
+    markerName=.crucible-weights-complete
     restartUnits=${lib.escapeShellArg (lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames)}
     versionsToKeep=${toString cfg.download.versionsToKeep}
     excludeArgs=( ${lib.escapeShellArgs cfg.download.exclude} )
@@ -249,8 +267,43 @@ let
       active="$(basename "$(readlink "$currentLink")")"
     fi
 
-    if [ "$active" = "$revision" ] && [ -d "$targetDir" ]; then
-      echo "crucible-weights: revision $revision already active, nothing to do"
+    # Completion marker: identifies the tree as a finished download of THIS
+    # repo at THIS revision with THIS exclusion set. Written immediately after
+    # the fetch succeeds, before the symlink flip; a failed or superseded fetch
+    # never writes it.
+    markerFile="$targetDir/$markerName"
+    expectedMarker="rev=$revision|repo=$repo|excl=$exclusionsStr"
+
+    # A tree is rollback material ONLY if its marker matches. An unmarked (or
+    # mismatched) tree is a partial: the fetch resumes over it, and the prune
+    # below may discard it — it must never displace a complete older tree.
+    needFetch=1
+    if [ -d "$targetDir" ]; then
+      if [ -s "$markerFile" ]; then
+        firstLine="$(head -n 1 -- "$markerFile" 2>/dev/null || true)"
+        if [ "$firstLine" = "$expectedMarker" ]; then
+          needFetch=0
+          echo "crucible-weights: $targetDir complete (rev=$revision, repo=$repo, excl=$exclusionsStr)"
+        else
+          echo "crucible-weights: $targetDir exists but its marker is stale; will fetch (resumes from existing files)"
+        fi
+      else
+        # A directory without a readable completion marker is NOT trusted as
+        # complete: a crash between creating the tree and writing the marker
+        # leaves an arbitrary partial there. Fall through to hf download,
+        # which verifies and resumes from the existing files; the marker is
+        # written only after that download succeeds.
+        echo "crucible-weights: $targetDir present without marker; re-verifying via download (resumes from existing files)"
+      fi
+    fi
+
+    # Nothing to do only when the live tree IS the intent and that tree is
+    # proven complete. A matching marker with `current` pointing elsewhere is
+    # the rollback / crash-before-flip case: fall through and re-point (and
+    # restart) without re-fetching. A stale marker on the live revision
+    # re-fetches with the new exclusion set.
+    if [ "$active" = "$revision" ] && [ "$needFetch" -eq 0 ]; then
+      echo "crucible-weights: revision $revision already active and complete, nothing to do"
       trap - EXIT
       write_metric complete
       exit 0
@@ -260,9 +313,12 @@ let
     # protected names passed as arguments — oldest first, until at most `keep`
     # older trees remain. Protection is the symlink target only; there is no
     # container inspection here, because the bind mount pins the inode.
+    # Unmarked trees are NOT rollback candidates at all: they are removed
+    # outright. Counting them (by mtime) would let a newer partial evict a
+    # complete older tree, stranding a failed switch with no way back.
     prune() { # keep, then protected dir names
       local keep="$1"; shift
-      local victims=() d base p
+      local candidates=() partials=() d base p
       for d in "$versionsDir"/*; do
         [ -d "$d" ] || continue
         base="''${d##*/}"
@@ -271,9 +327,17 @@ let
           [ "$base" = "$p" ] && skip=1
         done
         [ "$skip" -eq 1 ] && continue
-        victims+=("$d")
+        if [ -s "$d/$markerName" ]; then
+          candidates+=("$d")
+        else
+          partials+=("$d")
+        fi
       done
-      [ "''${#victims[@]}" -gt "$keep" ] || return 0
+      for d in "''${partials[@]}"; do
+        echo "crucible-weights: removing incomplete version tree $d"
+        rm -rf -- "$d"
+      done
+      [ "''${#candidates[@]}" -gt "$keep" ] || return 0
       # `ls -1dt` lists newest first; delete everything past the newest `keep`.
       local n i=0
       while IFS= read -r n; do
@@ -282,7 +346,7 @@ let
         [ "$i" -gt "$keep" ] || continue
         echo "crucible-weights: pruning superseded version $n"
         rm -rf -- "$n"
-      done < <(ls -1dt "''${victims[@]}")
+      done < <(ls -1dt "''${candidates[@]}")
     }
 
     # Free the space BEFORE the fetch: mid-transfer usage is then bounded at the
@@ -290,39 +354,13 @@ let
     # setting left behind.
     prune $((versionsToKeep - 1)) "$active" "$revision"
 
-    markerFile="$targetDir/.crucible-weights-complete"
-    expectedMarker="rev=$revision|excl=$exclusionsStr"
-    if [ -d "$targetDir" ]; then
-      if [ -f "$markerFile" ]; then
-        read -r firstLine < "$markerFile"
-        if [ "$firstLine" = "$expectedMarker" ]; then
-          echo "crucible-weights: $targetDir complete (rev=$revision, excl=$exclusionsStr), nothing to do"
-          trap - EXIT
-          write_metric complete
-          exit 0
-        else
-          echo "crucible-weights: $targetDir exists but exclusions/revision changed; will fetch (resumes from existing files)"
-        fi
-      else
-        # A directory without the completion marker is NOT trusted as
-        # complete: a crash between creating the tree and writing the marker
-        # leaves an arbitrary partial there. Fall through to hf download,
-        # which verifies and resumes from the existing files; the marker is
-        # written only after that download succeeds.
-        echo "crucible-weights: $targetDir present without marker; re-verifying via download (resumes from existing files)"
-      fi
+    if [ "$needFetch" -eq 1 ]; then
+      write_metric pending
+      echo "crucible-weights: fetching $repo @ $revision into $targetDir"
+      # Idempotent, resumable: interrupted downloads resume from existing files.
+      "$hf" download "$repo" --revision "$revision" --local-dir "$targetDir" "''${excludeFlags[@]}"
+      echo "$expectedMarker" > "$markerFile"
     fi
-
-    write_metric pending
-    echo "crucible-weights: fetching $repo @ $revision into $targetDir"
-    # Idempotent, resumable: interrupted downloads resume from existing files.
-    "$hf" download "$repo" --revision "$revision" --local-dir "$targetDir" "''${excludeFlags[@]}"
-
-    # The completion marker is written immediately after the fetch succeeds,
-    # before the symlink flip: a failed or superseded fetch never writes it, so
-    # the next run sees the partial and resumes rather than trusting an
-    # incomplete tree.
-    echo "$expectedMarker" > "$markerFile"
 
     # Atomic swap. `ln -sf` onto an existing symlink-to-a-directory follows the
     # link and creates the new one INSIDE it; rename(2) over the link replaces
@@ -528,10 +566,74 @@ let
         echo "crucible: could not write $markerFile; a failed hand-off will not be retried" >&2
       fi
 
+      # Which units were actually running before the restart? try-restart only
+      # restarts active units, and on a boot the role unit is still queued
+      # behind this one — a queued-but-never-started unit is not a failed
+      # hand-off, and waiting for it here would deadlock the switch
+      # transaction this unit may be running inside.
+      runningUnits=""
+      declare -A beforeTs
+      for _u in $restartUnits; do
+        if "$systemctl" is-active --quiet "$_u"; then
+          runningUnits="$runningUnits $_u"
+          # Capture the activation timestamp BEFORE the restart: right after
+          # `--no-block` returns, the OLD instance may still report `active`
+          # while the stop drain runs (up to 130 s). A changed
+          # ExecMainStartTimestamp plus ActiveState=active is the only
+          # evidence the NEW instance is up.
+          beforeTs[$_u]="$("$systemctl" show "$_u" --property=ExecMainStartTimestamp --value 2>/dev/null || echo none)"
+        fi
+      done
+
       echo "crucible: restarting $restartUnits to load the new image"
       if ! "$systemctl" try-restart --no-block $restartUnits; then
         echo "crucible: restart of $restartUnits failed" >&2
         exit 1
+      fi
+
+      # --no-block returned when the job was ENQUEUED, not when it finished.
+      # The completed marker may only be written once every unit that was
+      # running is running the NEW instance again: if the restart later
+      # fails, the marker must still say `pending:` so the next run re-issues
+      # it instead of skipping on an exact id match. A failed unit exits at
+      # once; a unit still mid-restart is waited for (the stop drain alone
+      # is up to 130 s); a timeout leaves `pending:` and fails the run — the
+      # next run re-issues the restart. The cost of a pending marker is one
+      # extra try-restart per subsequent pull run; the cost of a false
+      # completed marker is a silently undeployed bump. The bounds are
+      # overridable for the test harness (CRUCIBLE_HANDOFF_WAIT / _INTERVAL).
+      handoffWait=''${CRUCIBLE_HANDOFF_WAIT:-240}
+      handoffInterval=''${CRUCIBLE_HANDOFF_INTERVAL:-5}
+      if [ -n "$runningUnits" ]; then
+        waited=0
+        while :; do
+          allNew=1
+          anyFailed=0
+          for _u in $runningUnits; do
+            state="$("$systemctl" show "$_u" --property=ActiveState --value 2>/dev/null || echo unknown)"
+            ts="$("$systemctl" show "$_u" --property=ExecMainStartTimestamp --value 2>/dev/null || echo none)"
+            if [ "$state" = failed ]; then
+              anyFailed=1
+              allNew=0
+            elif [ "$state" != active ] || [ "$ts" = "''${beforeTs[$_u]}" ] || [ "$ts" = none ]; then
+              # Not up yet, or still the pre-restart instance.
+              allNew=0
+            fi
+          done
+          if [ "$allNew" -eq 1 ]; then
+            break
+          fi
+          if [ "$anyFailed" -eq 1 ]; then
+            echo "crucible: a restarted unit is failed; hand-off left pending" >&2
+            exit 1
+          fi
+          if [ "$waited" -ge "$handoffWait" ]; then
+            echo "crucible: restarted units are not confirmed active within ''${handoffWait}s; hand-off left pending" >&2
+            exit 1
+          fi
+          sleep "$handoffInterval"
+          waited=$((waited + handoffInterval))
+        done
       fi
 
       # Only now is the hand-off complete, so only now does the marker stop
@@ -589,7 +691,7 @@ let
         # side of -p.
         ++ [
           "-p"
-          "${cfg.bindAddress}:${toString cfg.port}:${toString cfg.port}"
+          "${publishAddress}:${toString cfg.port}:${toString cfg.port}"
         ]
         # DNS-rebinding guard. The image ships with no Host list; this is the
         # module's addition. Emitted before the env map so a host that sets
