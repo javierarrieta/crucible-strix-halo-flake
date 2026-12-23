@@ -563,6 +563,58 @@ if grep -q 'CRUCIBLE_PULL_CFG_ExecStart' <<< "$NP"; then
 else
   ok "pull off: no pull unit"
 fi
+# --- the three sites that had no assertion able to fail ---------------------
+# Each of the three below was mutation-tested before being pinned: the source
+# was changed, the matching assertion was observed to fail, and the source was
+# restored. `render` supplies its own trailing `;`, so callers pass none.
+
+# (a) The role unit's own restart policy. Nothing pinned it — only the PULL
+# unit's Restart was asserted. Flipping `Restart = "on-failure"`
+# (nixos/module.nix, role serviceConfig) to "no" passed every suite, and a
+# non-restarting server never recovers from a transient weights-load failure.
+grep -q -- '^CRUCIBLE_CFG_Restart=on-failure$' <<< "$(render "rev = \"$REV_A\"")" \
+  && ok "role unit Restart=on-failure" \
+  || fail "role unit Restart is not on-failure"
+
+# (b) environment merge precedence. `env = profileEntry.environment //
+# cfg.environment` makes the HOST operand win, which is what the comment at
+# that line claims. Swapping the operands so the profile wins over the host
+# escaped the catalog suite, because no case set a host key that collides with
+# a profile key. flash-next sets CRUCIBLE_DRAFT_HEAD=q2.
+RE="$(render "rev = \"$REV_A\"; envOverride = { CRUCIBLE_DRAFT_HEAD = \"host-wins\"; }")"
+if grep -q -- '-e CRUCIBLE_DRAFT_HEAD=host-wins' <<< "$RE"; then
+  ok "a host environment key overrides the profile's value for the same key"
+else
+  fail "host environment does NOT override the profile — merge precedence is inverted"
+fi
+# A host key that does not collide must still be appended, and must not disturb
+# the profile's own keys.
+RE2="$(render "rev = \"$REV_A\"; envOverride = { CRUCIBLE_HOST_ONLY_KEY = \"1\"; }")"
+if grep -q -- '-e CRUCIBLE_HOST_ONLY_KEY=1' <<< "$RE2" \
+   && grep -q -- '-e CRUCIBLE_DRAFT_HEAD=q2' <<< "$RE2"; then
+  ok "a non-colliding host key is appended and the profile's keys survive"
+else
+  fail "a non-colliding host key is missing, or the override dropped profile keys"
+fi
+
+# (c) The openFirewall gate. Nothing asserted the firewall was CLOSED by
+# default, so deleting the `cfg.enable && cfg.openFirewall` guard around
+# networking.firewall.allowedTCPPorts passed every suite. That is the
+# security-relevant direction: an unconditionally-open port on a host that did
+# not ask for one. Pin both sides of the gate, not only the open one.
+RF="$(render "rev = \"$REV_A\"")"
+if grep -q '^FIREWALL_ALLOWED_TCP=$' <<< "$RF" \
+   && grep -q '^OPEN_FIREWALL=false$' <<< "$RF"; then
+  ok "firewall closed by default (openFirewall defaults to false)"
+else
+  fail "firewall is not closed by default: $(grep '^FIREWALL_ALLOWED_TCP=' <<< "$RF")"
+fi
+RF_ON="$(render "rev = \"$REV_A\"; openFirewall = true")"
+if grep -q '^FIREWALL_ALLOWED_TCP=8790$' <<< "$RF_ON"; then
+  ok "openFirewall=true opens cfg.port"
+else
+  fail "openFirewall=true did not open cfg.port: $(grep '^FIREWALL_ALLOWED_TCP=' <<< "$RF_ON")"
+fi
 
 echo
 if [ $status -eq 0 ]; then echo "ALL PASS"; else echo "FAILURES PRESENT"; fi

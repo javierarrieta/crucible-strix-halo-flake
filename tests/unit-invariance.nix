@@ -25,7 +25,14 @@
   extraRunArgs ? [ ],
   exclude ? [ ],
   modelsBaseDir ? "/var/lib/crucible-models",
-}:
+  # Host-level `environment` entries, merged over the active profile's. Used
+  # to pin the merge precedence: a host key that collides with a profile key
+  # must render the HOST value.
+  envOverride ? { },
+  # openFirewall is gated (default false); pass true/false to pin both sides
+  # of the gate rather than only the open one.
+  openFirewall ? null,
+}: 
 let
   lib = import (toString <nixpkgs> + "/lib");
   mod = import ../nixos/module.nix;
@@ -53,8 +60,9 @@ let
         ) // (if user != null then { inherit user; } else { }) // (
           if bind != null then { bindAddress = bind; } else { }
         ) // (if apiKeyFile != null then { inherit apiKeyFile; } else { }) // (
-          if extraRunArgs != [ ] then { inherit extraRunArgs; } else { }
-        );
+          if extraRunArgs != [ ] then { inherit extraRunArgs; } else { }) // (
+          if envOverride != { } then { environment = envOverride; } else { }
+        ) // (if openFirewall != null then { openFirewall = openFirewall; } else { });
       }
       # A complete valid rootless declaration on purpose: a bare
       # `users.users.<u>.uid` fails pinned nixpkgs' "exactly one of
@@ -110,6 +118,8 @@ let
 in
 ''
   ### PROFILE=${profile} TOVERSIONED=${if toVersioned then "true" else "false"} DOWNLOAD=${if download then "true" else "false"}
+  OPEN_FIREWALL=${if ev.config.services.crucible.openFirewall then "true" else "false"}
+  FIREWALL_ALLOWED_TCP=${builtins.toString (ev.config.networking.firewall.allowedTCPPorts or [ ])}
   PINNED_IMAGE=${ev.config.services.crucible.image}
   RUN_IMAGE=${if ev.config.services.crucible.pull.enable then "local" else "pinned"}
   ${dumpUnit "crucible"}
