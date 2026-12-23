@@ -477,8 +477,11 @@ let
     # target, only the restart marker is missing): the server is still
     # running on an older complete tree, and the pre-flip prune protects only
     # the flipped target plus the last verified tree, so it could delete
-    # the very tree the server may still be bound to. The post-flip prune
-    # enforces retention once the restart is verified.
+    # the very tree the server may still be bound to. When NO restart marker
+    # exists at all, `$restartOk` is empty and the protection names nothing
+    # about the bound tree either; the guard below skips the prune entirely
+    # in that case. The post-flip prune enforces retention once the restart
+    # is verified.
     if [ "$active" != "$revision" ] || [ "$needFetch" -eq 1 ]; then
       # The pre-flip prune protects `$active` as the live tree. When the live
       # tree is UNKNOWABLE (`current` is not a symlink — missing, or replaced
@@ -488,16 +491,37 @@ let
       # prune and say so — the post-flip prune still enforces retention once
       # the flip and restart are verified.
       skipPrune=0
+      skipWhy=""
       if [ "$liveKnown" -eq 0 ] && [ -n "$restartUnits" ]; then
         for _u in $restartUnits; do
           if "$systemctl" is-active --quiet "$_u"; then
             skipPrune=1
+            skipWhy="$currentLink is not a symlink and a server unit is active; the live tree is unknowable"
+            break
+          fi
+        done
+      fi
+      # An empty `$restartOk` means no restart has EVER been verified on this
+      # host (first sync, or the marker write failed). The protected set
+      # {active, revision, ""} then names the symlink's target and the
+      # intent, but NOT the tree a running server is bound to: `current`
+      # being a symlink does not help, because the server may predate the
+      # last flip (a bump fetched and flipped, then power lost before the
+      # restart), so the live link can name a tree the server is not on.
+      # While a server unit is active, skipping the pre-flip prune is the
+      # safe direction; retention is enforced by the post-flip prune once a
+      # restart is verified.
+      if [ "$skipPrune" -eq 0 ] && [ -z "$restartOk" ] && [ -n "$restartUnits" ]; then
+        for _u in $restartUnits; do
+          if "$systemctl" is-active --quiet "$_u"; then
+            skipPrune=1
+            skipWhy="no verified restart is recorded; the tree a running server is bound to is unknown"
             break
           fi
         done
       fi
       if [ "$skipPrune" -eq 1 ]; then
-        echo "crucible-weights: $currentLink is not a symlink and a server unit is active; the live tree is unknowable, skipping the pre-flip prune" >&2
+        echo "crucible-weights: $skipWhy, skipping the pre-flip prune" >&2
       else
         prune $((versionsToKeep - 1)) "$active" "$revision" "$restartOk"
       fi
@@ -605,7 +629,10 @@ let
     # Record that the server is running this revision, but only after the
     # post-flip prune: a run that dies while pruning must still redo the prune
     # on retry. An unchecked write failure costs at most one extra restart,
-    # never a wrong skip.
+    # never a wrong skip (the no-op gate requires the marker to name the
+    # intent's revision). It also leaves the NEXT run with an empty
+    # `$restartOk`, which skips that run's pre-flip prune — retention is
+    # enforced later, never wrongly.
     if ! printf '%s\n' "$revision" > "$restartMarkerFile"; then
       echo "crucible-weights: could not record the completed restart in $restartMarkerFile; the next run may restart once more" >&2
     fi

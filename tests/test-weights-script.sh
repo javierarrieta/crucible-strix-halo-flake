@@ -51,6 +51,10 @@
 #   - an unknowable live tree (`current` is not a symlink) while a server
 #     unit is active skips the pre-flip prune, so rollback material cannot be
 #     deleted out from under the running container (case 24).
+#   - with no restart marker at all, the pre-flip prune is skipped even when
+#     `current` IS a symlink: the tree the running server is bound to is
+#     unknown (a flip whose restart never completed), so the prune must not
+#     delete rollback material (case 25).
 #
 # Nothing here needs root, network, or a GPU. The stubs are shell scripts
 # that log their argv and obey scenario state files under $WORK; the script
@@ -91,6 +95,7 @@ REPO_ID="turboderp/GLM-5.3-Flash-exl3"
 REV_A="$(printf 'a%.0s' $(seq 40))"
 REV_B="$(printf 'b%.0s' $(seq 40))"
 REV_C="$(printf 'c%.0s' $(seq 40))"
+REV_D="$(printf 'd%.0s' $(seq 40))"
 
 # Must match the marker grammar in nixos/module.nix; pinned by the cases
 # below, so a grammar change has to update this file too.
@@ -770,6 +775,44 @@ if [ -d "$PROFILE_DIR/versions/$REV_B" ]; then
 else
   fail "the pre-flip prune deleted the newer tree too"
 fi
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+if grep -qF 'skipping the pre-flip prune' "$WORK/err"; then
+  ok "stderr explains the skipped prune"
+else
+  fail "stderr lacks the skipped-prune explanation"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 25) no verified restart: the pre-flip prune is skipped even when current IS a symlink ---"
+# The reviewer's hole: the server runs on REV_A; a bump to REV_B was fetched
+# and flipped, but power was lost before the restart completed (or the restart
+# marker's write failed), so NO restart marker exists; the intent then moves
+# to REV_C. `current` IS a symlink (liveKnown=1), so the unknowable-live
+# guard does not fire, and a pre-flip prune protecting only {B, C, ""} has
+# two unprotected marked candidates (A, D) and keep=1: it would delete the
+# oldest — REV_A, the very tree the running server is still bound to. With no
+# verified restart recorded, the tree the server runs on is unknown, so the
+# pre-flip prune must skip. The fetch then fails, so the post-flip prune
+# never runs and every seeded tree must survive.
+reset
+write_intent "$PROFILE" "$REV_C"
+seed_tree "$REV_A" "$(expected_marker "$REV_A")" "2020-01-01 00:00:00"
+seed_tree "$REV_B" "$(expected_marker "$REV_B")" "2021-01-01 00:00:00"
+seed_tree "$REV_D" "$(expected_marker "$REV_D")" "2022-01-01 00:00:00"
+ln -sfn "$PROFILE_DIR/versions/$REV_B" "$PROFILE_DIR/current"
+touch "$WORK/hf_fail"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a failed fetch with no restart marker exited 0"; else ok "run fails on the fetch (rc=$RC)"; fi
+if [ -d "$PROFILE_DIR/versions/$REV_A" ]; then
+  ok "the tree the running server is bound to survived (pre-flip prune skipped)"
+else
+  fail "the pre-flip prune deleted the tree the running server is bound to"
+fi
+if [ -d "$PROFILE_DIR/versions/$REV_D" ]; then
+  ok "the second unprotected tree survived too"
+else
+  fail "the pre-flip prune deleted an unprotected tree with no restart marker"
+fi
+expect_eq "current untouched (fetch failed before the flip)" "$REV_B" "$(current_target)"
 expect_eq "metric reports failed" "failed" "$(metric_state)"
 if grep -qF 'skipping the pre-flip prune' "$WORK/err"; then
   ok "stderr explains the skipped prune"
