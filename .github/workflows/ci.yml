@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          # Explicit, not assumed: every step below needs builtins.getFlake
+          # and the new nix CLI. A no-op if already the action's default.
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      # Every suite runs even if an earlier one failed (one CI pass shows all
+      # breakage), but never on a cancelled job — a superseded run should stop
+      # spending the runner, which `always()` would not do.
+      - name: Eval-error suite
+        if: ${{ !cancelled() }}
+        run: bash tests/test-eval-errors.sh
+      - name: Profile-catalog suite
+        if: ${{ !cancelled() }}
+        run: bash tests/test-profile-catalog.sh
+      - name: Unit-invariance suite
+        if: ${{ !cancelled() }}
+        run: bash tests/test-unit-invariance.sh
+      - name: Pull-script suite
+        if: ${{ !cancelled() }}
+        run: bash tests/test-pull-script.sh
+      - name: Weights-script suite
+        if: ${{ !cancelled() }}
+        run: bash tests/test-weights-script.sh
+      - name: Bump-script suite
+        if: ${{ !cancelled() }}
+        run: bash tests/test-bump-script.sh
+      - name: Verify-units suite
+        if: ${{ !cancelled() }}
+        run: bash tests/test-verify-units.sh
+      - name: Systemd verification gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/verify-units.sh
