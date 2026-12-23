@@ -45,6 +45,9 @@ jobs:
       - name: Bump-script suite
         if: ${{ !cancelled() }}
         run: bash tests/test-bump-script.sh
+      - name: Verify-units suite
+        if: ${{ !cancelled() }}
+        run: bash tests/test-verify-units.sh
       - name: Systemd verification gate
         if: ${{ !cancelled() }}
         run: bash scripts/verify-units.sh
