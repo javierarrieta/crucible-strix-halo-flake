@@ -226,6 +226,16 @@ let
     else
       "\"${lib.replaceStrings [ "\\" "\"" "%" "$" ] [ "\\\\" "\\\"" "%%" "$$" ] a}\"";
 
+  # One element of the completion marker's exclusion field, made unambiguous.
+  # The marker serialises `download.exclude` as a single field, and a plain
+  # '|'-joined list is NOT injective: ["a|b"] and ["a","b"] both render `a|b`,
+  # so a tree fetched with one exclusion set is accepted as complete for the
+  # other and the server runs on a tree whose files were never fetched.
+  # Escaping the field's own characters makes the list -> string map
+  # decodable, hence injective: `a\|b` can only have come from the single
+  # glob `a|b`, and `a|b` only from the two globs `a` and `b`.
+  escapeMarkerPattern = p: lib.replaceStrings [ "\\" "|" ] [ "\\\\" "\\|" ] p;
+
   # The role unit's pre-start guard. Versioned: refuse to start on a missing
   # tree (podman would happily create an empty bind source). Unversioned with
   # downloads on: blocking fetch (halogen's unversioned pattern) — this is
@@ -323,35 +333,86 @@ let
     excludeArgs=( ${lib.escapeShellArgs cfg.download.exclude} )
     excludeFlags=()
     for _p in "''${excludeArgs[@]}"; do excludeFlags+=( --exclude "$_p" ); done
-    exclusionsStr=${lib.escapeShellArg (lib.concatStringsSep "|" cfg.download.exclude)}
-
-    mkdir -p "$versionsDir"
+    # Injective (see escapeMarkerPattern): ['a|b'] and ['a','b'] must not
+    # produce the same completion marker.
+    exclusionsStr=${lib.escapeShellArg (lib.concatStringsSep "|" (map escapeMarkerPattern cfg.download.exclude))}
 
     textfileDir=${lib.escapeShellArg cfg.metricsTextfileDir}
     write_metric() {
       # Empty dir means metrics disabled on this host.
       [ -n "$textfileDir" ] || return 0
-      mkdir -p "$textfileDir"
+      mkdir -p "$textfileDir" || return 1
       {
         printf 'crucible_weights_desired_revision_info{revision="%s"} 1\n' "''${revision:-unknown}"
         printf 'crucible_weights_current_revision_info{revision="%s"} 1\n' "''${active:-none}"
         printf 'crucible_weights_state{state="%s"} 1\n' "$1"
-      } > "$textfileDir/crucible-weights.prom.tmp.$$"
+      } > "$textfileDir/crucible-weights.prom.tmp.$$" || return 1
       mv "$textfileDir/crucible-weights.prom.tmp.$$" "$textfileDir/crucible-weights.prom"
     }
 
-    # Installed before anything can fail, so a failure that happens before the
+    # Every metric write is checked, never fatal: by the time most of them run
+    # the fetch has already happened, so a metrics-directory problem must not
+    # take the sync down with it. `metricDone` is raised ONLY by a TERMINAL
+    # write whose publish actually succeeded (the `complete` that ends a good
+    # run, or the requeue's `pending`); until one lands, the trap below keeps
+    # the wire honest.
+    publish_metric() { # state, 1 when this write is the run's terminal outcome
+      if write_metric "$1"; then
+        if [ "''${2:-0}" -eq 1 ]; then metricDone=1; fi
+      else
+        echo "crucible-weights: could not publish the $1 metric; the next run republishes the true state" >&2
+      fi
+      return 0
+    }
+
+    # Installed BEFORE the first fallible versions-directory operation
+    # (`mkdir -p "$versionsDir"` below), so a failure that happens before the
     # intent file is even readable still publishes `failed` instead of leaving
     # a previous run's `complete` on the wire while the unit churns — and it
     # stays armed to the last line: a run that dies in the post-flip prune has
     # already moved `current` and restarted the server, and the wire must not
     # keep reporting the pre-flip `pending` as if nothing happened. The flag
-    # is what the success paths raise instead of disarming the trap: every
-    # terminal metric write (`complete`, or the requeue's `pending`) happens
-    # before the flag goes up, so the trap only ever fires for runs that ended
-    # without publishing their own outcome.
+    # is what the success paths raise instead of disarming the trap, so the
+    # trap only ever fires for runs that ended without publishing their own
+    # outcome successfully.
     metricDone=0
-    trap 'if [ "$metricDone" -eq 0 ]; then write_metric failed; fi' EXIT
+    trap 'if [ "$metricDone" -eq 0 ]; then write_metric failed || true; fi' EXIT
+
+    mkdir -p "$versionsDir"
+
+    # Is a server unit CONFIRMED not running? `systemctl is-active` cannot
+    # answer that: it exits non-zero for a failed unit, for one still in
+    # `activating`, and for one parked in `auto-restart` — exactly the units
+    # whose hand-off still has to be verified — so using it alone silently
+    # drops them and the script can record a completion it never checked.
+    # Ask for the explicit states instead and fail CLOSED: only a unit
+    # systemd positively reports as inactive/dead/masked/not-found may be
+    # skipped, and a probe that cannot be answered counts as running.
+    unit_confirmed_stopped() { # unit name
+      local _st _ss
+      _st="$("$systemctl" show "$1" --property=ActiveState --value 2>/dev/null || echo unknown)"
+      _ss="$("$systemctl" show "$1" --property=SubState --value 2>/dev/null || echo unknown)"
+      # A unit waiting out RestartSec is coming back; never treat it as down.
+      [ "$_ss" = auto-restart ] && return 1
+      case "$_st" in
+        inactive|dead|masked|not-found) return 0 ;;
+        # active, reloading, activating, failed, unknown, anything else.
+        *) return 1 ;;
+      esac
+    }
+
+    # One open of the intent file, both lines from the same snapshot. The file
+    # is a symlink that setup-etc re-points on every activation, so two
+    # separate `sed` opens could straddle that re-point and pair an OLD
+    # profile with a NEW revision — syncing one profile's repo into another's
+    # layout. Read it once, then validate the shape it came back with.
+    read_intent() { # -> INTENT_PROFILE, INTENT_REVISION, INTENT_LINES
+      local _raw
+      _raw="$(cat -- "$intentFile" 2>/dev/null || true)"
+      INTENT_LINES="$(printf '%s\n' "$_raw" | wc -l)"
+      INTENT_PROFILE="$(printf '%s\n' "$_raw" | sed -n '1p' | tr -d '\r')"
+      INTENT_REVISION="$(printf '%s\n' "$_raw" | sed -n '2p' | tr -d '\r')"
+    }
 
     # The intent is two lines: profile name, then revision. The revision is
     # run-time state, not build-time text (see the comment above).
@@ -359,13 +420,22 @@ let
       echo "crucible-weights: $intentFile not readable; nothing to do" >&2
       exit 1
     fi
+    read_intent
+    # Exactly two lines. A third line means the file is not the intent this
+    # unit was built against (a hand edit, a foreign file, a truncated write
+    # plus a stale tail); guessing which two of N lines matter is how an
+    # old-profile/new-revision pair gets fetched.
+    if [ "$INTENT_LINES" -ne 2 ]; then
+      echo "crucible-weights: $intentFile is not a two-line profile/revision intent (read $INTENT_LINES line(s)); refusing to guess" >&2
+      exit 1
+    fi
     # Normalisation strips ONLY carriage returns (a CRLF-edited intent must
     # still parse). Nothing else: whitespace inside the revision is unsafe
     # content the guard below has to see and refuse — `tr -d '[:space:]'`
     # here once turned a hand-edited 'x y' into the safe-looking 'xy' and
     # walked straight past the guard (test-weights case 19 pins it).
-    intentProfile="$(sed -n '1p' "$intentFile" | tr -d '\r')"
-    revision="$(sed -n '2p' "$intentFile" | tr -d '\r')"
+    intentProfile="$INTENT_PROFILE"
+    revision="$INTENT_REVISION"
 
     # Profile-mismatch guard. A stale unit definition triggered against a
     # different profile's intent would sync the wrong repo into the wrong
@@ -393,6 +463,29 @@ let
         ;;
     esac
     targetDir="$versionsDir/$revision"
+
+    # Finish an interrupted publication before anything reads the tree. The
+    # fetch below stages under a dot-prefixed name (see there), so a run that
+    # died between the two renames leaves the published path MISSING and the
+    # bytes under `.<revision>.stage.<pid>`. Nothing else ever removes those:
+    # the prune globs `versionsDir/*`, which does not match a leading dot.
+    # Sweep them here -- the one belonging to THIS revision goes back into the
+    # published path when that path is gone (completing the publication rather
+    # than re-downloading tens of GiB), and every other staged generation is
+    # residue of an intent that is no longer declared and is removed.
+    for _staged in "$versionsDir"/.*.stage.*; do
+      [ -d "$_staged" ] || continue
+      case "$_staged" in
+        "$versionsDir"/."$revision".stage.*)
+          if [ ! -e "$targetDir" ]; then
+            mv -- "$_staged" "$targetDir"
+          else
+            rm -rf -- "$_staged"
+          fi
+          ;;
+        *) rm -rf -- "$_staged" ;;
+      esac
+    done
 
     # The symlink is the single source of truth for what is live: the running
     # container has whatever it pointed at bind-mounted, and the bind pins the
@@ -455,8 +548,7 @@ let
     # the marker.
     if [ "$active" = "$revision" ] && [ "$needFetch" -eq 0 ] && [ "$restartOk" = "$revision" ]; then
       echo "crucible-weights: revision $revision already active and complete, nothing to do"
-      write_metric complete
-      metricDone=1
+      publish_metric complete 1
       exit 0
     fi
 
@@ -542,39 +634,36 @@ let
     # in that case. The post-flip prune enforces retention once the restart
     # is verified.
     if [ "$active" != "$revision" ] || [ "$needFetch" -eq 1 ]; then
-      # The pre-flip prune protects `$active` as the live tree. When the live
-      # tree is UNKNOWABLE (`current` is not a symlink — missing, or replaced
-      # by a real directory) but a server unit is active, that protection
-      # names nothing: the running container is still bound to some tree, and
-      # pruning could delete the very rollback material it needs. Skip the
-      # prune and say so — the post-flip prune still enforces retention once
-      # the flip and restart are verified.
+      # Fail closed on the pre-flip prune whenever the tree a running server is
+      # bound to cannot be named. The protected set {active, revision,
+      # restartOk} only covers the tree the server is on if those three names
+      # agree, and three independent things can break that:
+      #   - `current` is not a symlink (missing, or a real directory): `$active`
+      #     is empty, so the protection names no tree at all;
+      #   - no restart has EVER been verified (`$restartOk` empty): the server
+      #     may predate the last flip, so the live link names a tree it is not
+      #     on;
+      #   - `$active` and `$restartOk` DISAGREE: this unit flipped `current`
+      #     and its restart was never verified, and anything else can have
+      #     restarted the server since — the pull unit's own try-restart, the
+      #     role unit's Restart=on-failure, an operator. Whichever tree that
+      #     restart bound is not necessarily named by either marker.
+      # In all three cases skipping is the safe direction: retention is still
+      # enforced by the post-flip prune once a restart is verified.
       skipPrune=0
       skipWhy=""
-      if [ "$liveKnown" -eq 0 ] && [ -n "$restartUnits" ]; then
-        for _u in $restartUnits; do
-          if "$systemctl" is-active --quiet "$_u"; then
-            skipPrune=1
-            skipWhy="$currentLink is not a symlink and a server unit is active; the live tree is unknowable"
-            break
-          fi
-        done
+      if [ "$liveKnown" -eq 0 ]; then
+        skipWhy="$currentLink is not a symlink, so the live tree is unknowable"
+      elif [ -z "$restartOk" ]; then
+        skipWhy="no verified restart is recorded, so the tree a running server is bound to is unknown"
+      elif [ "$active" != "$restartOk" ]; then
+        skipWhy="$currentLink names $active but the last verified restart is $restartOk, so a restart from outside this unit may have bound a tree neither names"
       fi
-      # An empty `$restartOk` means no restart has EVER been verified on this
-      # host (first sync, or the marker write failed). The protected set
-      # {active, revision, ""} then names the symlink's target and the
-      # intent, but NOT the tree a running server is bound to: `current`
-      # being a symlink does not help, because the server may predate the
-      # last flip (a bump fetched and flipped, then power lost before the
-      # restart), so the live link can name a tree the server is not on.
-      # While a server unit is active, skipping the pre-flip prune is the
-      # safe direction; retention is enforced by the post-flip prune once a
-      # restart is verified.
-      if [ "$skipPrune" -eq 0 ] && [ -z "$restartOk" ] && [ -n "$restartUnits" ]; then
+      if [ -n "$skipWhy" ] && [ -n "$restartUnits" ]; then
         for _u in $restartUnits; do
-          if "$systemctl" is-active --quiet "$_u"; then
+          if ! unit_confirmed_stopped "$_u"; then
             skipPrune=1
-            skipWhy="no verified restart is recorded; the tree a running server is bound to is unknown"
+            skipWhy="$skipWhy and a server unit is not confirmed stopped"
             break
           fi
         done
@@ -587,11 +676,50 @@ let
     fi
 
     if [ "$needFetch" -eq 1 ]; then
-      write_metric pending
-      echo "crucible-weights: fetching $repo @ $revision into $targetDir"
+      publish_metric pending
+      # Fetch into a FRESH STAGING GENERATION, never into the published tree.
+      # The old code pointed `hf download --local-dir` straight at
+      # `$versionsDir/$revision`, which is the tree `current` names when this is
+      # a stale-marker re-fetch of the LIVE revision: a repo or exclusion
+      # change then rewrote the bytes a running server has bind-mounted, and a
+      # fetch that died halfway left the live tree partial with no way to tell.
+      #
+      # Staging costs no extra disk, because the existing tree is MOVED into the
+      # staging name rather than copied: `hf download` is idempotent and
+      # resumable, so it verifies and resumes over the bytes already there.
+      # The published path therefore appears exactly once, complete and marked.
+      #
+      # The staging name is dot-prefixed so the retention prune's
+      # `versionsDir/*` glob cannot see or count it, and carries `$$` so two
+      # runs never collide. A run that dies in between leaves the published path
+      # missing; the sweep near the top of the script finishes that publication
+      # on the next run instead of re-downloading.
+      stageDir="$versionsDir/.$revision.stage.$$"
+      if [ -d "$targetDir" ]; then
+        mv -- "$targetDir" "$stageDir"
+      else
+        mkdir -p "$stageDir"
+      fi
+      echo "crucible-weights: fetching $repo @ $revision into $stageDir"
       # Idempotent, resumable: interrupted downloads resume from existing files.
-      "$hf" download "$repo" --revision "$revision" --local-dir "$targetDir" "''${excludeFlags[@]}"
-      echo "$expectedMarker" > "$markerFile"
+      if ! "$hf" download "$repo" --revision "$revision" --local-dir "$stageDir" "''${excludeFlags[@]}"; then
+        # Put the tree back: a failed fetch must never leave the published path
+        # missing. Whatever was there before (a stale-marked tree, a partial,
+        # nothing at all) is exactly what the next run expects to find, and the
+        # staged bytes stay resumable either way.
+        if [ ! -e "$targetDir" ]; then
+          mv -- "$stageDir" "$targetDir" || true
+        fi
+        echo "crucible-weights: fetch into the staged generation failed; the published tree is left as it was" >&2
+        exit 1
+      fi
+      # The marker is written INSIDE the staged tree, before it is published, so
+      # a complete tree can never appear at the published path unmarked.
+      printf '%s\n' "$expectedMarker" > "$stageDir/$markerName"
+      # Publish: one rename, same filesystem (the staging dir is a sibling under
+      # versions/), so the published path flips from the old tree to the new one
+      # atomically.
+      mv -- "$stageDir" "$targetDir"
     fi
 
     # A crash between the `ln -s` and the `mv -T` below leaves a stray
@@ -637,10 +765,15 @@ let
     # and the restart marker below is only written after verification, so a
     # retry redoes the restart.
     if [ -n "$restartUnits" ]; then
+      # Enumerate by explicit state, not by `is-active`: a unit that is
+      # `activating`, `failed`, or parked in `auto-restart` makes `is-active`
+      # exit non-zero, and dropping it here would leave `activeRestartUnits`
+      # empty and record `complete` plus the restart marker for a hand-off that
+      # was never verified. Only a unit CONFIRMED stopped is skipped.
       activeRestartUnits=""
       declare -A beforeTs
       for _u in $restartUnits; do
-        if "$systemctl" is-active --quiet "$_u"; then
+        if ! unit_confirmed_stopped "$_u"; then
           activeRestartUnits="$activeRestartUnits $_u"
           beforeTs[$_u]="$("$systemctl" show "$_u" --property=ExecMainStartTimestamp --value 2>/dev/null || echo none)"
         fi
@@ -710,28 +843,45 @@ let
       echo "crucible-weights: could not record the completed restart in $restartMarkerFile; the next run may restart once more" >&2
     fi
 
-    write_metric complete
-    # The run's own outcome is published; from here the trap must stay quiet
-    # (the requeue below exits non-zero on purpose, but it writes its own
-    # `pending` first).
-    metricDone=1
-
+    # Requeue check BEFORE the terminal metric, from ONE snapshot of the intent
+    # file: the run must not publish `complete` for a revision that has already
+    # been superseded, and the two lines must not come from two different
+    # generations of a symlink that setup-etc re-points underneath us.
+    #
     # A bump that landed while this fetch was running is not silently dropped.
     # The path unit activates this service with StartUnit, a no-op while it is
     # already activating, so without this the newer intent would not be picked
     # up until the next change or a reboot. Exiting non-zero lets the restart
-    # policy run the reconciler against the new intent. The metric says
-    # `pending`: the newest desired revision is not synced yet.
-    _nowProfile="$(sed -n '1p' "$intentFile" | tr -d '\r')"
-    _nowRevision="$(sed -n '2p' "$intentFile" | tr -d '\r')"
-    if [ "$_nowProfile" != "$expectedProfile" ] || [ "$_nowRevision" != "$revision" ]; then
+    # policy run the reconciler against the new intent.
+    read_intent
+    _moved=0
+    if [ "$INTENT_LINES" -ne 2 ]; then
+      # The intent is malformed. Still "moved": requeue rather than call the
+      # run complete against an intent that cannot be read, and never put an
+      # unvalidated string on the metrics wire.
+      _nowProfile=unknown
+      _nowRevision=unknown
+      _moved=1
+    else
+      _nowProfile="$INTENT_PROFILE"
+      _nowRevision="$INTENT_REVISION"
+      [ "$_nowProfile" != "$expectedProfile" ] && _moved=1
+      [ "$_nowRevision" != "$revision" ] && _moved=1
+    fi
+    if [ "$_moved" -eq 1 ]; then
       echo "crucible-weights: intent moved to $_nowProfile@$_nowRevision mid-run; requeueing" >&2
       # The metric must report the NEW desired revision while `active` stays on
-      # the revision that was actually fetched and restarted.
+      # the revision that was actually fetched and restarted. This is the run's
+      # terminal outcome, so it is the one that disarms the trap -- but only if
+      # the publish actually landed.
       revision="$_nowRevision"
-      write_metric pending
+      publish_metric pending 1
       exit 1
     fi
+
+    # Nothing moved: this run's outcome is `complete`, and it is terminal, so it
+    # is what raises `metricDone` -- and only when the write succeeded.
+    publish_metric complete 1
   '';
 
   # Pull the pinned image, publish it under the constant localhost/crucible
@@ -790,6 +940,33 @@ let
     # Image id resolved from the manifest-digest listing when the offline
     # fallback fires. Empty unless a digest match proved the bytes are local.
     digestId=""
+
+    # Atomic marker publish. A bare `>` truncates first, so a crash between the
+    # truncate and the write leaves an EMPTY marker -- and an empty marker is
+    # exactly the shape the absent-marker upgrade compatibility below would
+    # read as "nothing owed". Write a sibling temp file and rename(2) it over
+    # the marker: readers see either the whole old marker or the whole new one.
+    # `mv -T` refuses to rename onto a directory, so an unwritable marker path
+    # still fails loudly instead of silently writing inside it.
+    write_marker() { # content
+      local _tmp="$markerFile.tmp.$$"
+      if ! printf '%s\n' "$1" > "$_tmp"; then
+        rm -f -- "$_tmp"
+        return 1
+      fi
+      if ! mv -T -- "$_tmp" "$markerFile"; then
+        rm -f -- "$_tmp"
+        return 1
+      fi
+    }
+
+    # Bounded self-healing for a run killed between the temp write and the
+    # rename. Only files matching this run's marker name AND a numeric pid are
+    # removed; the marker itself is never touched.
+    for _leftover in "$stateDir"/published-image-id.tmp.*; do
+      [ -f "$_leftover" ] || continue
+      rm -f -- "$_leftover"
+    done
 
     attempts=3
     n=1
@@ -865,18 +1042,25 @@ let
     #   <id>          the hand-off completed for that id; nothing is owed only
     #                 when it equals the id being published right now
     #   pending:<id>  this unit died mid-hand-off; the restart is still owed
-    #   (absent/empty) predates the marker, the state dir was wiped, or the
-    #                 marker is unreadable: treat as completed. Any non-empty
-    #                 marker that does not equal the current id —
-    #                 `pending:<id>` or a stale completed id — forces the
-    #                 restart; only an exact match, or an absent/empty
-    #                 (unreadable) marker, skips.
+    #   (path absent) predates the marker, or the state dir was wiped: treat as
+    #                 completed, which is the deliberate upgrade compatibility.
+    # Anything else — `pending:<id>`, a stale completed id, an EMPTY marker,
+    # an unreadable one, a truncated one — forces the restart. The distinction
+    # that matters is `markerPresent`: an empty or unreadable marker is NOT the
+    # absent case. Reading it as "nothing owed" is how a truncated write turns
+    # into a silently undeployed bump, so a present-but-unusable marker falls
+    # through to the hand-off, which rewrites it as `pending:` and re-issues
+    # the restart.
+    markerPresent=0
+    if [ -e "$markerFile" ] || [ -L "$markerFile" ]; then
+      markerPresent=1
+    fi
     published=""
-    if [ -r "$markerFile" ]; then
-      published="$(cat "$markerFile")"
+    if [ "$markerPresent" -eq 1 ] && [ -r "$markerFile" ]; then
+      published="$(head -n 1 -- "$markerFile" 2>/dev/null || true)"
     fi
 
-    if [ "$previousId" = "$pinnedId" ] && { [ "$published" = "$pinnedId" ] || [ -z "$published" ]; }; then
+    if [ "$previousId" = "$pinnedId" ] && { [ "$published" = "$pinnedId" ] || [ "$markerPresent" -eq 0 ]; }; then
       echo "crucible: $CRUCIBLE_LOCAL_IMAGE already names $CRUCIBLE_IMAGE and the role units already restarted onto it; server left alone"
       exit 0
     fi
@@ -888,7 +1072,7 @@ let
     # With the tag published first, a failed marker write orphaned the
     # hand-off: the retry saw previousId == pinnedId and skipped the restart.
     mkdir -p "$stateDir"
-    if ! printf 'pending:%s\n' "$pinnedId" > "$markerFile"; then
+    if ! write_marker "pending:$pinnedId"; then
       echo "crucible: could not write $markerFile; refusing hand-off (no tag moved, no restart issued)" >&2
       exit 1
     fi
@@ -910,22 +1094,34 @@ let
       # failure to enqueue takes the non-zero path (the marker already says
       # pending).
 
-      # Which units were actually running before the restart? Include active
-      # (and reloading) units plus units already failed or waiting in
-      # auto-restart: `is-active` returns non-zero for a failed unit, so
-      # using it alone would drop exactly the units whose failed hand-off
-      # must be verified, leaving runningUnits empty and the script recording
-      # `completed` without checking. On a boot the role unit is genuinely
-      # inactive/dead (still queued behind this one): skip it, because waiting
-      # for it here would deadlock the switch transaction this unit may be
-      # running inside.
+      # Is a server unit CONFIRMED not running? This is an allowlist inversion
+      # on purpose. Naming the states to include (active, reloading, failed,
+      # auto-restart) leaves a hole: a unit in plain `activating` — a stop
+      # drain, a daemon-reload, a slow ExecStartPre — or one whose state
+      # cannot be read at all (`unknown`) is dropped, runningUnits comes back
+      # empty, and the script records `completed` for a hand-off it never
+      # checked. Only the states systemd positively reports as stopped may be
+      # skipped; everything else, including a probe that fails, is verified.
+      # On a boot the role unit is genuinely inactive/dead (still queued
+      # behind this one): skip it, because waiting for it here would deadlock
+      # the switch transaction this unit may be running inside.
+      unit_confirmed_stopped() { # unit name
+        local _st _ss
+        _st="$("$systemctl" show "$1" --property=ActiveState --value 2>/dev/null || echo unknown)"
+        _ss="$("$systemctl" show "$1" --property=SubState --value 2>/dev/null || echo unknown)"
+        # A unit waiting out RestartSec is coming back; never treat it as down.
+        [ "$_ss" = auto-restart ] && return 1
+        case "$_st" in
+          inactive|dead|masked|not-found) return 0 ;;
+          # active, reloading, activating, failed, unknown, anything else.
+          *) return 1 ;;
+        esac
+      }
+
       runningUnits=""
       declare -A beforeTs
       for _u in $restartUnits; do
-        _state="$("$systemctl" show "$_u" --property=ActiveState --value 2>/dev/null || echo unknown)"
-        _substate="$("$systemctl" show "$_u" --property=SubState --value 2>/dev/null || echo unknown)"
-        if [ "$_state" = active ] || [ "$_state" = reloading ] \
-          || [ "$_state" = failed ] || [ "$_substate" = auto-restart ]; then
+        if ! unit_confirmed_stopped "$_u"; then
           runningUnits="$runningUnits $_u"
           # Capture the activation timestamp BEFORE the restart: right after
           # `--no-block` returns, the OLD instance may still report `active`
@@ -949,8 +1145,11 @@ let
       # it instead of skipping on an exact id match. A failed unit exits at
       # once (`ActiveState=failed`), and a Restart=on-failure role unit shows
       # `SubState=auto-restart` while it waits to be restarted, which is also
-      # a failed hand-off rather than a slow one; a unit still mid-restart is
-      # waited for (the stop drain alone is up to 130 s); a timeout leaves
+      # a failed hand-off rather than a slow one. A unit whose state cannot be
+      # read at all is NOT treated as up: `ActiveState=unknown` never equals
+      # `active`, so it is waited for and, failing that, times out into
+      # `pending:`. A unit still mid-restart is waited for (the stop drain
+      # alone is up to 130 s); a timeout leaves
       # `pending:` and fails the run — the next run re-issues the restart. The
       # cost of a pending marker is one extra try-restart per subsequent pull
       # run; the cost of a false completed marker is a silently undeployed
@@ -997,8 +1196,10 @@ let
       # Only now is the hand-off complete, so only now does the marker stop
       # saying `pending:`. Unchecked for the same reason as above: the worst
       # case is one extra restart per subsequent run for as long as the write
-      # keeps failing, not a silently undeployed bump.
-      if ! printf '%s\n' "$pinnedId" > "$markerFile"; then
+      # keeps failing, not a silently undeployed bump. Atomic for the same
+      # reason as the pending write: a crash here must not leave an EMPTY
+      # marker, which the skip path above would read as "nothing owed".
+      if ! write_marker "$pinnedId"; then
         echo "crucible: could not record the completed hand-off in $markerFile; the next run may restart once more" >&2
       fi
     fi

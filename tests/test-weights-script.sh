@@ -54,7 +54,32 @@
 #   - with no restart marker at all, the pre-flip prune is skipped even when
 #     `current` IS a symlink: the tree the running server is bound to is
 #     unknown (a flip whose restart never completed), so the prune must not
-#     delete rollback material (case 25).
+#     delete rollback material (case 25);
+#   - the fetch never writes into the tree `current` names: it stages under a
+#     dot-prefixed generation and publishes by rename, so a stale-marker
+#     re-fetch of the LIVE revision cannot mutate the bytes a running server
+#     has bind-mounted, and a fetch that dies leaves the published tree
+#     exactly as it was (cases 26-28);
+#   - a crashed run's staged generation is finished into the published path
+#     rather than re-downloaded, and another revision's staged generation is
+#     residue and is removed (case 28);
+#   - the pre-flip prune is skipped when `current` and the restart marker
+#     DISAGREE and a server unit is not confirmed stopped, at
+#     versionsToKeep=1 where an unprotected tree is deleted outright
+#     (case 29, second render);
+#   - unit state is discovered from explicit ActiveState/SubState, not
+#     `is-active`: a unit stuck in `activating`, and a probe that cannot be
+#     answered at all, are both treated as RUNNING and verified rather than
+#     skipped into a false `complete` (cases 30-31);
+#   - the intent file is read as ONE snapshot and must have exactly two
+#     lines; a one- or three-line file is refused instead of guessed at,
+#     and a CRLF intent still parses (cases 32-34);
+#   - the exclusion field of the completion marker is injective: the marker
+#     for two globs `a` and `b` must NOT be accepted for the single glob
+#     `a|b` (case 35, second render);
+#   - the metric trap is armed before the first fallible versions-directory
+#     operation, and a metrics-directory failure is reported rather than
+#     aborting the sync or leaving a stale `complete` (cases 36-37).
 #
 # Nothing here needs root, network, or a GPU. The stubs are shell scripts
 # that log their argv and obey scenario state files under $WORK; the script
@@ -181,12 +206,21 @@ fi
 #   intent_move  exists => copied over the intent file when hf runs, modelling
 #               a bump that lands mid-fetch
 #   restart_fail exists => try-restart exits 1
-#   role_inactive   exists => is-active fails (inactive/masked role unit)
+#   role_inactive   exists => the role unit is confirmed stopped
+#               (ActiveState=inactive, SubState=dead; is-active non-zero)
 #   role_failed     exists => show reports ActiveState=failed
 #   role_auto_restart exists => after a restart, show reports activating /
 #               auto-restart
 #   role_stuck      exists => after a restart, show reports activating / start
 #               with a FIXED ExecMainStartTimestamp (never comes back)
+#   role_activating exists => show reports activating/start BEFORE any restart
+#               too. is-active is non-zero for this state, which is exactly
+#               the hole an is-active enumeration falls into.
+#   role_probe_fail exists => BOTH `show` and `is-active` exit non-zero: the
+#               unit's state cannot be read at all, so it must be treated as
+#               running (fail closed), never as stopped.
+#   metrics_block   exists => the hf stub makes $METRICS unwritable, so the
+#               TERMINAL metric write is the one that fails
 cat > "$STUB/hf" <<'STUB'
 #!/usr/bin/env bash
 # Log the argv, then model a download: create the --local-dir and put a
@@ -196,6 +230,11 @@ cat > "$STUB/hf" <<'STUB'
 printf 'hf %s\n' "$*" >> "$CALLS"
 if [ -f "$WORK/intent_move" ]; then
   cp "$WORK/intent_move" "$CRUCIBLE_INTENT_FILE"
+fi
+# Break the metrics dir at the TERMINAL write only: every metric write that
+# happens before the fetch has already landed by the time this stub runs.
+if [ -f "$WORK/metrics_block" ]; then
+  chmod 555 "$METRICS" 2>/dev/null || true
 fi
 if [ -f "$WORK/hf_fail" ]; then
   echo "stub hf: download failed" >&2
@@ -223,34 +262,61 @@ cat > "$STUB/systemctl" <<'STUB'
 printf 'systemctl' >> "$CALLS_SYSTEMCTL"
 for _a in "$@"; do printf ' [%s]' "$_a" >> "$CALLS_SYSTEMCTL"; done
 printf '\n' >> "$CALLS_SYSTEMCTL"
+# One place answers ActiveState/SubState so `show` and `is-active` cannot
+# disagree about the scenario, and so adding a scenario means editing one
+# list. Order matters: the most specific scenario wins.
+role_active_state() {
+  local _n
+  _n="$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"
+  if [ -f "$WORK/role_inactive" ]; then echo inactive
+  elif [ -f "$WORK/role_failed" ]; then echo failed
+  elif [ -f "$WORK/role_auto_restart" ] && [ "$_n" -ge 1 ]; then echo activating
+  elif [ -f "$WORK/role_stuck" ] && [ "$_n" -ge 1 ]; then echo activating
+  elif [ -f "$WORK/role_activating" ]; then echo activating
+  else echo active; fi
+}
+role_sub_state() {
+  local _n
+  _n="$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"
+  if [ -f "$WORK/role_failed" ]; then echo failed
+  elif [ -f "$WORK/role_auto_restart" ] && [ "$_n" -ge 1 ]; then echo auto-restart
+  elif [ -f "$WORK/role_stuck" ] && [ "$_n" -ge 1 ]; then echo start
+  elif [ -f "$WORK/role_activating" ]; then echo start
+  elif [ -f "$WORK/role_inactive" ]; then echo dead
+  else echo running; fi
+}
+
 case "$1" in
   try-restart)
     echo $(( $(cat "$WORK/restart_count" 2>/dev/null || echo 0) + 1 )) > "$WORK/restart_count"
     [ -f "$WORK/restart_fail" ] && exit 1
     exit 0 ;;
-  is-active) [ -f "$WORK/role_inactive" ] && exit 1; exit 0 ;;
+  is-active)
+    # Model the REAL contract: exit 0 only for a unit that is active or
+    # reloading. Everything else — inactive, dead, masked, failed,
+    # activating, auto-restart — is non-zero, and `role_probe_fail` makes the
+    # query itself fail. This is why the script may not enumerate with it.
+    [ -f "$WORK/role_probe_fail" ] && exit 3
+    case "$(role_active_state)" in
+      active|reloading) exit 0 ;;
+      *) exit 3 ;;
+    esac ;;
   show)
     prop=""
     for _a in "$@"; do case "$_a" in --property=*) prop="${_a#--property=}";; esac; done
-    _count="$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"
+    # A probe that cannot be answered at all. The script must read this as
+    # "unknown" and treat the unit as RUNNING, never as stopped.
+    [ -f "$WORK/role_probe_fail" ] && exit 1
     case "$prop" in
-      ActiveState)
-        if [ -f "$WORK/role_failed" ]; then echo failed
-        elif [ -f "$WORK/role_auto_restart" ] && [ "$_count" -ge 1 ]; then echo activating
-        elif [ -f "$WORK/role_stuck" ] && [ "$_count" -ge 1 ]; then echo activating
-        else echo active; fi ;;
-      SubState)
-        if [ -f "$WORK/role_failed" ]; then echo failed
-        elif [ -f "$WORK/role_auto_restart" ] && [ "$_count" -ge 1 ]; then echo auto-restart
-        elif [ -f "$WORK/role_stuck" ] && [ "$_count" -ge 1 ]; then echo start
-        else echo running; fi ;;
+      ActiveState) role_active_state ;;
+      SubState) role_sub_state ;;
       ExecMainStartTimestamp)
         # The timestamp must CHANGE when a restart is issued, or the
         # verification cannot tell the new instance from the old one still
         # draining. role_stuck models a unit that never comes back: fixed
         # timestamp, never active.
         if [ -f "$WORK/role_stuck" ]; then echo "ts-stuck"
-        else echo "ts-$_count"; fi ;;
+        else echo "ts-$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"; fi ;;
       *) echo "" ;;
     esac
     exit 0 ;;
@@ -273,6 +339,7 @@ reset() {
   : > "$CALLS"; : > "$CALLS_SYSTEMCTL"; rm -f "$WORK/error.log"
   rm -f "$WORK/hf_fail" "$WORK/restart_fail" "$WORK/intent_move" "$WORK/role_inactive"
   rm -f "$WORK/role_failed" "$WORK/role_auto_restart" "$WORK/role_stuck" "$WORK/restart_count"
+  rm -f "$WORK/role_activating" "$WORK/role_probe_fail" "$WORK/metrics_block"
   rm -rf "$MODELS" "$METRICS"
   mkdir -p "$MODELS"
   write_intent "$PROFILE" "$REV_A"
@@ -298,16 +365,19 @@ seed_tree() { # rev, marker-content-or-EMPTY, mtime-override-or-empty
   fi
 }
 
-run_script() {
-  CRUCIBLE_PROFILE_DIR="$PROFILE_DIR" CRUCIBLE_INTENT_FILE="$INTENT" \
+run_script_with() { # script-path profile-dir
+  CRUCIBLE_PROFILE_DIR="$2" CRUCIBLE_INTENT_FILE="$INTENT" \
   WORK="$WORK" CALLS="$CALLS" CALLS_SYSTEMCTL="$CALLS_SYSTEMCTL" \
+  METRICS="$METRICS" \
   PATH="$STUB:$PATH" \
-  bash "$WORK/sync.sh" >"$WORK/out" 2>"$WORK/err"
+  bash "$1" >"$WORK/out" 2>"$WORK/err"
   RC=$?
   if [ -n "${VERBOSE:-}" ]; then
     sed 's/^/  | /' "$WORK/out"; sed 's/^/  ! /' "$WORK/err"
   fi
 }
+
+run_script() { run_script_with "$WORK/sync.sh" "$PROFILE_DIR"; }
 
 expect_eq() { # label expected actual
   if [ "$2" = "$3" ]; then ok "$1 = $3"; else fail "$1: expected [$2], got [$3]"; fi
@@ -366,12 +436,33 @@ metric_current_revision() {
 hf_calls() { grep -c '^hf ' "$CALLS" 2>/dev/null || true; }
 restart_calls() { grep -c 'try-restart' "$CALLS_SYSTEMCTL" 2>/dev/null || true; }
 
+# The --local-dir the fetch actually used. The script stages under a
+# dot-prefixed generation and publishes by rename, so this is NOT the
+# published path while the download is in flight.
+hf_local_dir() {
+  sed -nE 's/.* --local-dir ([^ ]*).*/\1/p' "$CALLS" | head -1
+}
+
+staged_leftovers() {
+  ls -A "$PROFILE_DIR/versions" 2>/dev/null | grep -c '^\.' || true
+}
+
 echo "--- 1) first sync: fetch, marker, flip, restart, complete ---"
 reset
 run_script
 expect_eq "exit code" 0 "$RC"
 expect_eq "hf called once" 1 "$(hf_calls)"
-expect_eq "hf argv" "hf download $REPO_ID --revision $REV_A --local-dir $PROFILE_DIR/versions/$REV_A" "$(cat "$CALLS")"
+# The download targets a staged generation, never the published tree. The pid
+# suffix is run state, so assert the shape rather than the exact name.
+case "$(hf_local_dir)" in
+  "$PROFILE_DIR/versions/.$REV_A.stage."*)
+    ok "hf downloaded into the staged generation .${REV_A:0:8}…stage.<pid>" ;;
+  *)
+    fail "hf downloaded into [$(hf_local_dir)], which is not a staged generation under versions/" ;;
+esac
+expect_eq "fetch used the declared repo and revision" \
+  "hf download $REPO_ID --revision $REV_A" \
+  "$(sed -E 's/ --local-dir.*//' "$CALLS")"
 expect_eq "marker content" "$(expected_marker "$REV_A")" "$(marker_of "$REV_A")"
 expect_eq "current -> fetched tree" "$REV_A" "$(current_target)"
 expect_eq "restart command" "systemctl [try-restart] [crucible.service]" "$(grep 'try-restart' "$CALLS_SYSTEMCTL" | head -1)"
@@ -685,10 +776,11 @@ for badrev in "feature/x" "../x" "-x" "x y"; do
 done
 
 echo "--- 20) inactive/masked role unit: skip restart, still flip/prune/mark/complete ---"
-# is-active fails (unit inactive or masked). The sync must not call
-# try-restart or require the unit to become active; the flip is safe and the
-# next unit start will run current. Completion metric and restart marker still
-# record the revision.
+# The unit is CONFIRMED stopped (ActiveState=inactive, SubState=dead), which
+# is the only state that may be skipped. The sync must not call try-restart or
+# require the unit to become active; the flip is safe and the next unit start
+# will run current. Completion metric and restart marker still record the
+# revision.
 reset
 touch "$WORK/role_inactive"
 run_script
@@ -819,6 +911,315 @@ if grep -qF 'skipping the pre-flip prune' "$WORK/err"; then
 else
   fail "stderr lacks the skipped-prune explanation"; sed 's/^/  ! /' "$WORK/err"
 fi
+
+# --- extra renders ---------------------------------------------------------
+# Two invariants are only observable with build-time settings the main render
+# does not use: a retention of 1 (the pre-flip prune guard, where an
+# unprotected tree is deleted outright) and a NON-EMPTY exclusion set (the
+# marker's exclusion field). Same module, same stub rewrite, different option
+# values — so these are the real rendered scripts, not approximations.
+render_variant() { # name, nix-attribute-fragment -> sets VARIANT_SCRIPT
+  local _name="$1" _attrs="$2"
+  cat > "$WORK/expr-$_name.nix" <<EOF
+let
+  ev = import <nixpkgs/nixos/lib/eval-config.nix> {
+    system = "x86_64-linux";
+    modules = [
+      $REPO/nixos/module.nix
+      { system.stateVersion = "26.05"; }
+      {
+        services.crucible = {
+          enable = true;
+          modelsBaseDir = "$MODELS";
+          modelProfile = "$PROFILE";
+          metricsTextfileDir = "$METRICS";
+          $_attrs
+        };
+      }
+    ];
+  };
+in ev.config.systemd.services."crucible-weights".serviceConfig.ExecStart
+EOF
+  local _built
+  _built="$(nix-build "$WORK/expr-$_name.nix" --no-out-link 2>"$WORK/build-$_name.err")" || {
+    fail "could not render the $_name variant"
+    sed 's/^/    /' "$WORK/build-$_name.err"
+    return 1
+  }
+  sed -e "s|$HF_BIN|$STUB/hf|g" \
+      -e "s|$SYSTEMCTL_BIN|$STUB/systemctl|g" \
+      "$_built" > "$WORK/sync-$_name.sh"
+  chmod +x "$WORK/sync-$_name.sh"
+  VARIANT_SCRIPT="$WORK/sync-$_name.sh"
+}
+
+echo "--- 26) stale marker on the LIVE tree: re-fetch stages, then publishes by rename ---"
+# The tree `current` names carries a marker from an older exclusion set, so this
+# revision must be re-fetched while it is LIVE. The download may not target the
+# published path: it stages under a dot-prefixed generation and the marker is
+# written INSIDE that generation before a single rename publishes it. The end
+# state must be a complete, correctly-marked tree at the published path with no
+# staged residue behind it.
+reset
+seed_tree "$REV_A" "rev=$REV_A|repo=$REPO_ID|excl=STALE-OLD-SET"
+ln -sfn "$PROFILE_DIR/versions/$REV_A" "$PROFILE_DIR/current"
+printf '%s\n' "$REV_A" > "$PROFILE_DIR/$RESTART_MARKER_NAME"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "the live tree was re-fetched" 1 "$(hf_calls)"
+case "$(hf_local_dir)" in
+  "$PROFILE_DIR/versions/.$REV_A.stage."*)
+    ok "the fetch staged into .$REV_A…stage.<pid>, not into the published tree" ;;
+  *)
+    fail "the fetch targeted [$(hf_local_dir)], which is the published tree" ;;
+esac
+expect_eq "the published tree now carries the current marker" \
+  "$(expected_marker "$REV_A")" "$(marker_of "$REV_A")"
+expect_eq "current still names the revision" "$REV_A" "$(current_target)"
+expect_eq "no staged generation left behind" 0 "$(staged_leftovers)"
+
+echo "--- 27) failed fetch on the LIVE tree: the published tree and current survive ---"
+# A re-fetch of the live tree moves it aside before downloading. If the download
+# dies, the published path must NOT be left dangling: `current` would name a
+# missing tree and the role unit's pre-start guard would fail every start.
+reset
+seed_tree "$REV_A" "rev=$REV_A|repo=$REPO_ID|excl=STALE-OLD-SET"
+ln -sfn "$PROFILE_DIR/versions/$REV_A" "$PROFILE_DIR/current"
+printf '%s\n' "$REV_A" > "$PROFILE_DIR/$RESTART_MARKER_NAME"
+touch "$WORK/hf_fail"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a failed fetch exited 0"; else ok "run fails on the fetch (rc=$RC)"; fi
+if [ -d "$PROFILE_DIR/versions/$REV_A" ]; then
+  ok "the published tree is still there after the failed fetch"
+else
+  fail "the failed fetch left the published tree missing while current names it"
+fi
+expect_eq "the tree keeps its ORIGINAL marker, not a fresh one" \
+  "rev=$REV_A|repo=$REPO_ID|excl=STALE-OLD-SET" "$(marker_of "$REV_A")"
+expect_eq "current still resolves" "$REV_A" "$(current_target)"
+expect_eq "no staged generation left behind" 0 "$(staged_leftovers)"
+
+echo "--- 28) crashed publication: a staged generation is finished, not re-downloaded ---"
+# A run that died between the two renames leaves the published path MISSING and
+# the bytes under `.<revision>.stage.<pid>`. Nothing else removes those (the
+# prune globs `versionsDir/*`, which cannot match a leading dot), so the next
+# run must finish the publication rather than re-fetch tens of GiB. A staged
+# generation belonging to ANOTHER revision is residue of an intent that is no
+# longer declared, and is removed.
+reset
+mkdir -p "$PROFILE_DIR/versions/.${REV_A}.stage.999999"
+printf 'payload\n' > "$PROFILE_DIR/versions/.${REV_A}.stage.999999/model-00001-of-00001.exl3"
+printf '%s\n' "$(expected_marker "$REV_A")" \
+  > "$PROFILE_DIR/versions/.${REV_A}.stage.999999/$MARKER_NAME"
+mkdir -p "$PROFILE_DIR/versions/.${REV_B}.stage.999998"
+printf 'payload\n' > "$PROFILE_DIR/versions/.${REV_B}.stage.999998/model-00001-of-00001.exl3"
+run_script
+expect_eq "the staged bytes were finished into the published path, not re-fetched" 0 "$(hf_calls)"
+expect_eq "the published tree carries the marker from the staged generation" \
+  "$(expected_marker "$REV_A")" "$(marker_of "$REV_A")"
+expect_eq "current points at the finished tree" "$REV_A" "$(current_target)"
+if [ -d "$PROFILE_DIR/versions/.${REV_B}.stage.999998" ]; then
+  fail "another revision's staged generation was left behind"
+else
+  ok "another revision's staged generation was removed as residue"
+fi
+expect_eq "no staged generation left behind" 0 "$(staged_leftovers)"
+
+echo "--- 29) retention=1 with current and the restart marker DISAGREEING ---"
+# versionsToKeep=1 means an unprotected marked tree is deleted outright. The
+# server's last VERIFIED restart was REV_A, but `current` names REV_C: this unit
+# flipped and its restart was never verified, and something else (the pull
+# unit's try-restart, Restart=on-failure, an operator) may have restarted the
+# server onto a tree neither marker names. The pre-flip prune must skip, or it
+# deletes REV_B — a marked tree the server may be bound to. The fetch fails so
+# the post-flip prune never runs and the seeded trees must all survive.
+render_variant vtk1 'download.versionsToKeep = 1;'
+if [ -n "${VARIANT_SCRIPT:-}" ]; then
+  # A, B and C are complete trees; D (the intent) is NOT, so this run must
+  # fetch and the fetch fails. That keeps the post-flip prune — which would
+  # legitimately apply retention=1 once a restart is verified — out of the
+  # picture, so only the PRE-flip prune's behaviour is under test.
+  reset
+  seed_tree "$REV_A" "$(expected_marker "$REV_A")" "2020-01-01 00:00:00"
+  seed_tree "$REV_B" "$(expected_marker "$REV_B")" "2021-01-01 00:00:00"
+  seed_tree "$REV_C" "$(expected_marker "$REV_C")" "2022-01-01 00:00:00"
+  ln -sfn "$PROFILE_DIR/versions/$REV_C" "$PROFILE_DIR/current"
+  printf '%s\n' "$REV_A" > "$PROFILE_DIR/$RESTART_MARKER_NAME"
+  write_intent "$PROFILE" "$REV_D"
+  touch "$WORK/hf_fail"
+  run_script_with "$VARIANT_SCRIPT" "$PROFILE_DIR"
+  if [ "$RC" -eq 0 ]; then fail "a failed fetch exited 0"; else ok "run fails on the fetch (rc=$RC)"; fi
+  if [ -d "$PROFILE_DIR/versions/$REV_B" ]; then
+    ok "the unprotected tree survived: the pre-flip prune skipped"
+  else
+    fail "the pre-flip prune deleted a marked tree while current and the restart marker disagreed"
+  fi
+  if [ -d "$PROFILE_DIR/versions/$REV_A" ]; then
+    ok "the last verified-restart tree survived"
+  else
+    fail "the last verified-restart tree was deleted"
+  fi
+  if [ -d "$PROFILE_DIR/versions/$REV_C" ]; then
+    ok "the live tree survived"
+  else
+    fail "the live tree was deleted"
+  fi
+  if grep -qF 'skipping the pre-flip prune' "$WORK/err"; then
+    ok "stderr explains the skipped prune"
+  else
+    fail "stderr lacks the skipped-prune explanation"; sed 's/^/  ! /' "$WORK/err"
+  fi
+  # The reason must name the DISAGREEMENT, not merely one of the other two
+  # fail-closed causes: `current` is a symlink and a restart marker exists.
+  if grep -qF 'the last verified restart is' "$WORK/err"; then
+    ok "stderr names the current/restart-marker disagreement as the reason"
+  else
+    fail "stderr does not name the disagreement"; sed 's/^/  ! /' "$WORK/err"
+  fi
+else
+  fail "could not render the versionsToKeep=1 variant"
+fi
+
+echo "--- 30) a unit stuck in activating is a RUNNING unit, not a skipped one ---"
+# `is-active` exits non-zero for a unit in `activating`, so an enumeration built
+# on it drops exactly the units whose hand-off is still in flight. That leaves
+# the restart set empty, and the script would record `complete` plus the
+# restart marker for a restart it never verified. Only a unit systemd
+# positively reports as stopped may be skipped.
+reset
+touch "$WORK/role_activating"
+export CRUCIBLE_RESTART_WAIT=1 CRUCIBLE_RESTART_INTERVAL=1
+run_script
+unset CRUCIBLE_RESTART_WAIT CRUCIBLE_RESTART_INTERVAL
+if [ "$RC" -eq 0 ]; then fail "an unverified activating hand-off exited 0"; else ok "run fails while the unit is still activating (rc=$RC)"; fi
+expect_eq "the restart was still issued" 1 "$(restart_calls)"
+if grep -qF 'no active server unit' "$WORK/out"; then
+  fail "the script claimed there was no server unit to restart"
+else
+  ok "the activating unit was not dropped from the restart set"
+fi
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+expect_eq "no restart marker was recorded for an unverified hand-off" "<absent>" "$(restart_marker_of)"
+
+echo "--- 31) a unit whose state cannot be read is RUNNING, never stopped ---"
+# `systemctl show` failing is not evidence of anything. Treating it as
+# "not active" would skip the restart and record a completion that was never
+# checked; it must fail closed and be verified like any other unit.
+reset
+touch "$WORK/role_probe_fail"
+export CRUCIBLE_RESTART_WAIT=1 CRUCIBLE_RESTART_INTERVAL=1
+run_script
+unset CRUCIBLE_RESTART_WAIT CRUCIBLE_RESTART_INTERVAL
+if [ "$RC" -eq 0 ]; then fail "an unreadable unit state exited 0"; else ok "run fails when the unit state cannot be read (rc=$RC)"; fi
+expect_eq "the restart was still issued" 1 "$(restart_calls)"
+if grep -qF 'no active server unit' "$WORK/out"; then
+  fail "an unreadable unit state was treated as stopped"
+else
+  ok "an unreadable unit state was treated as running"
+fi
+expect_eq "metric reports failed" "failed" "$(metric_state)"
+expect_eq "no restart marker was recorded" "<absent>" "$(restart_marker_of)"
+
+echo "--- 32) a one-line intent is refused, not guessed at ---"
+reset
+printf '%s\n' "$PROFILE" > "$INTENT"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a one-line intent exited 0"; else ok "run refuses a one-line intent (rc=$RC)"; fi
+expect_eq "no fetch was attempted" 0 "$(hf_calls)"
+if grep -qF 'not a two-line' "$WORK/err"; then
+  ok "stderr names the shape violation"
+else
+  fail "stderr lacks the shape violation"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 33) a three-line intent is refused, not guessed at ---"
+# Three lines means this is not the intent the unit was built against. Picking
+# two of three is how an old profile gets paired with a new revision.
+reset
+printf '%s\n%s\nstray\n' "$PROFILE" "$REV_A" > "$INTENT"
+run_script
+if [ "$RC" -eq 0 ]; then fail "a three-line intent exited 0"; else ok "run refuses a three-line intent (rc=$RC)"; fi
+expect_eq "no fetch was attempted" 0 "$(hf_calls)"
+if grep -qF 'not a two-line' "$WORK/err"; then
+  ok "stderr names the shape violation"
+else
+  fail "stderr lacks the shape violation"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 34) a CRLF intent still parses ---"
+# The normalisation strips carriage returns and nothing else, so an intent
+# edited on Windows is still readable — while whitespace INSIDE the revision
+# stays unsafe and is refused (case 19).
+reset
+printf '%s\r\n%s\r\n' "$PROFILE" "$REV_A" > "$INTENT"
+run_script
+expect_eq "exit code" 0 "$RC"
+expect_eq "the fetch happened" 1 "$(hf_calls)"
+expect_eq "the revision parsed free of CR" "$REV_A" "$(current_target)"
+
+echo "--- 35) the exclusion field is injective ---"
+# The marker serialises `download.exclude` as one '|'-joined field, and a plain
+# join is NOT injective: the single glob `a|b` and the two globs `a`,`b` both
+# render `a|b`. A tree fetched under one exclusion set is then accepted as
+# complete for the other, and the server runs on a tree whose excluded files
+# were never fetched. Rendered with exclude = [ "a|b" ], the field must be
+# `a\|b`, so a tree marked `a|b` is NOT this configuration's tree.
+render_variant exclpipe 'download.exclude = [ "a|b" ];'
+if [ -n "${VARIANT_SCRIPT:-}" ]; then
+  # The marker that TWO globs `a`,`b` produce: must not be accepted here.
+  reset
+  seed_tree "$REV_A" "rev=$REV_A|repo=$REPO_ID|excl=a|b"
+  run_script_with "$VARIANT_SCRIPT" "$PROFILE_DIR"
+  expect_eq "the two-glob marker is NOT accepted for the single glob a|b" 1 "$(hf_calls)"
+  expect_eq "the tree is re-marked with the escaped field" \
+    "rev=$REV_A|repo=$REPO_ID|excl=a\\|b" "$(marker_of "$REV_A")"
+  # Positive control: the escaped field IS this configuration's marker, so it
+  # must be accepted and must not trigger a re-fetch.
+  reset
+  seed_tree "$REV_A" "rev=$REV_A|repo=$REPO_ID|excl=a\\|b"
+  run_script_with "$VARIANT_SCRIPT" "$PROFILE_DIR"
+  expect_eq "the escaped marker IS accepted" 0 "$(hf_calls)"
+else
+  fail "could not render the exclusion variant"
+fi
+
+echo "--- 36) a versions-dir failure before the trap would have left a stale complete ---"
+# The trap must be armed BEFORE the first fallible versions-directory operation.
+# With the profile path occupied by a plain file, `mkdir -p versions/` fails
+# immediately; a previous run's `complete` must not be left on the wire while
+# the unit churns.
+reset
+rm -rf "$PROFILE_DIR"
+touch "$PROFILE_DIR"
+mkdir -p "$METRICS"
+{
+  printf 'crucible_weights_desired_revision_info{revision="%s"} 1\n' "$REV_A"
+  printf 'crucible_weights_current_revision_info{revision="%s"} 1\n' "$REV_A"
+  printf 'crucible_weights_state{state="complete"} 1\n'
+} > "$METRICS/crucible-weights.prom"
+run_script
+if [ "$RC" -eq 0 ]; then fail "an unwritable versions dir exited 0"; else ok "run fails on the versions-dir error (rc=$RC)"; fi
+expect_eq "the stale complete was replaced by failed" "failed" "$(metric_state)"
+
+echo "--- 37) an unwritable metrics dir is reported, not fatal ---"
+# By the time most metric writes run, the fetch has already happened. A
+# metrics-directory problem must not take the sync down with it, and must not
+# silently leave a previous run's `complete` standing: the run reports that it
+# could not publish and keeps the trap armed.
+reset
+mkdir -p "$METRICS"
+chmod 555 "$METRICS"
+run_script
+chmod 755 "$METRICS"
+expect_eq "exit code" 0 "$RC"
+expect_eq "the sync still fetched" 1 "$(hf_calls)"
+expect_eq "the sync still flipped" "$REV_A" "$(current_target)"
+if grep -qF 'could not publish' "$WORK/err"; then
+  ok "stderr reports the metric that could not be published"
+else
+  fail "stderr is silent about the failed metric publish"; sed 's/^/  ! /' "$WORK/err"
+fi
+expect_eq "nothing was published to the wire" "<none>" "$(metric_state)"
 
 echo
 if [ -f "$WORK/error.log" ]; then

@@ -179,6 +179,13 @@ stubify "$SCRIPT" "$WORK/pull.sh"
 #                       it never comes back, so the verification must time
 #                       out (before the first restart it reports active, so it
 #                       is enumerated like a healthy unit)
+#   role_activating     exists => the role unit reports activating/start at
+#                       all times, including before the restart. A stop drain,
+#                       a daemon-reload or a slow ExecStartPre all look like
+#                       this. The unit is NOT stopped, so it must be verified.
+#   role_probe_fail     exists => every `systemctl show` exits non-zero: the
+#                       unit's state cannot be read at all. That is unknown,
+#                       which is not the same as stopped.
 #   restart_fail        exists => `systemctl try-restart` exits 1
 #   tag_fail            exists => `podman tag` exits 1 without persisting state
 # Encoded ref: slashes -> %. Every stub invocation appends one line to
@@ -269,17 +276,24 @@ case "$1" in
     fi
     exit 0 ;;
   show)
+    # A unit whose state cannot be read at all. The script must NOT read a
+    # failing probe as "stopped": that is the difference between verifying a
+    # running server and recording a completed hand-off for one it never
+    # looked at. Exit non-zero on every property, as a real failing probe does.
+    if [ -f "$WORK/role_probe_fail" ]; then exit 1; fi
     prop=""
     for _a in "$@"; do case "$_a" in --property=*) prop="${_a#--property=}";; esac; done
     case "$prop" in
       ActiveState)
-        if [ -f "$WORK/role_failed" ]; then echo failed
+        if [ -f "$WORK/role_activating" ]; then echo activating
+        elif [ -f "$WORK/role_failed" ]; then echo failed
         elif [ -f "$WORK/role_auto_restart" ]; then echo activating
         elif [ -f "$WORK/role_stuck" ] && [ "$(cat "$WORK/restart_count" 2>/dev/null || echo 0)" -ge 1 ]; then echo activating
         elif [ -f "$WORK/role_down" ]; then echo inactive
         else echo active; fi ;;
       SubState)
-        if [ -f "$WORK/role_auto_restart" ]; then echo auto-restart
+        if [ -f "$WORK/role_activating" ]; then echo start
+        elif [ -f "$WORK/role_auto_restart" ]; then echo auto-restart
         elif [ -f "$WORK/role_stuck" ] && [ "$(cat "$WORK/restart_count" 2>/dev/null || echo 0)" -ge 1 ]; then echo start
         elif [ -f "$WORK/role_failed" ]; then echo failed
         elif [ -f "$WORK/role_down" ]; then echo dead
@@ -340,6 +354,7 @@ reset() {
   # Every scenario state file must be wiped, or one case leaks into the next.
   rm -f "$WORK/pull_fail" "$WORK/pull_attempts" "$WORK/digests_out"
   rm -f "$WORK/role_down" "$WORK/role_failed" "$WORK/role_auto_restart" "$WORK/role_stuck"
+  rm -f "$WORK/role_activating" "$WORK/role_probe_fail"
   rm -f "$WORK/restart_fail" "$WORK/restart_count" "$WORK/tag_fail"
   rm -rf "$LOCALDIR" "$IDSDIR" "$STATE"
   mkdir -p "$LOCALDIR" "$IDSDIR" "$STATE"
@@ -734,6 +749,110 @@ fi
 # The tag DID move before the restart (the timeout comes after the tag step);
 # assert it so the case cannot pass by failing before the hand-off.
 expect_eq "tag moved before the restart" 1 "$(stub_calls "podman tag")"
+
+echo "--- 17) a unit stuck in activating is verified, never skipped into a completed marker ---"
+# A stop drain, a daemon-reload or a slow ExecStartPre all report
+# activating/start. That is neither `active` nor `failed` nor auto-restart, so
+# an allowlist enumeration drops the unit, runningUnits comes back empty, the
+# verification loop never runs, and the script records `completed` for a
+# hand-off it never checked. The marker must stay `pending:` instead.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf 'pending:%s\n' "$PINNED_ID" > "$STATE/published-image-id"
+touch "$WORK/role_activating"
+export CRUCIBLE_HANDOFF_WAIT=2 CRUCIBLE_HANDOFF_INTERVAL=1
+run_script "$IMAGE" "$DIGEST"
+unset CRUCIBLE_HANDOFF_WAIT CRUCIBLE_HANDOFF_INTERVAL
+expect_eq "exit code" 1 "$RC"
+expect_eq "marker still pending" "pending:$PINNED_ID" "$(marker_content)"
+expect_eq "restart was issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+if grep -qF 'not confirmed active within' "$WORK/err"; then
+  ok "stderr reports the verification timeout"
+else
+  fail "stderr lacks the timeout report"; sed 's/^/  ! /' "$WORK/err"
+fi
+
+echo "--- 18) an unreadable unit state is treated as running, not as stopped ---"
+# `systemctl show` failing is unknown, which is not the same as stopped.
+# Reading a failed probe as stopped leaves runningUnits empty and the script
+# records `completed` for a hand-off it never verified.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf 'pending:%s\n' "$PINNED_ID" > "$STATE/published-image-id"
+touch "$WORK/role_probe_fail"
+export CRUCIBLE_HANDOFF_WAIT=2 CRUCIBLE_HANDOFF_INTERVAL=1
+run_script "$IMAGE" "$DIGEST"
+unset CRUCIBLE_HANDOFF_WAIT CRUCIBLE_HANDOFF_INTERVAL
+expect_eq "exit code" 1 "$RC"
+expect_eq "marker still pending" "pending:$PINNED_ID" "$(marker_content)"
+expect_eq "restart was issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+
+echo "--- 19) an EMPTY marker with a current local tag forces the hand-off ---"
+# A crash between the truncate and the write leaves an EMPTY marker. That is
+# NOT the absent case: reading it as "nothing owed" turns a truncated write
+# into a silently undeployed bump.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$LOCAL_IMAGE")"
+: > "$STATE/published-image-id"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "exit code" 0 "$RC"
+expect_eq "the tag was re-published" 1 "$(stub_calls "podman tag")"
+expect_eq "restart issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+expect_eq "marker completed" "$PINNED_ID" "$(marker_content)"
+
+echo "--- 20) a present-but-UNREADABLE marker path is not the absent case ---"
+# A dangling symlink: `-e` is false but `-L` is true, so the path EXISTS, and
+# it cannot be read. Both facts must push the script into the hand-off rather
+# than into the absent-marker upgrade skip.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$LOCAL_IMAGE")"
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$LOCAL_IMAGE")"
+ln -s "$WORK/no-such-target" "$STATE/published-image-id"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "exit code" 0 "$RC"
+expect_eq "the tag was re-published" 1 "$(stub_calls "podman tag")"
+expect_eq "restart issued" "systemctl [try-restart] [--no-block] [crucible.service]" "$(systemctl_argv)"
+expect_eq "marker completed" "$PINNED_ID" "$(marker_content)"
+if [ -L "$STATE/published-image-id" ]; then
+  fail "the dangling symlink survived the hand-off"
+else
+  ok "the rename replaced the dangling symlink with a real marker"
+fi
+
+echo "--- 21) a crashed marker write leaves no temp litter behind ---"
+# The atomic publish writes a sibling temp and renames it over the marker. A
+# run killed between the two leaves that temp behind; the next run must sweep
+# it, and a finished run must leave none.
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+# A temp left by a run that died before its rename.
+printf 'pending:%s\n' "$PINNED_ID" > "$STATE/published-image-id.tmp.424242"
+run_script "$IMAGE" "$DIGEST"
+expect_eq "exit code" 0 "$RC"
+expect_eq "marker completed" "$PINNED_ID" "$(marker_content)"
+if [ -e "$STATE/published-image-id.tmp.424242" ]; then
+  fail "the crashed run's temp marker survived the sweep"
+else
+  ok "the crashed run's temp marker was swept"
+fi
+if ls "$STATE"/published-image-id.tmp.* >/dev/null 2>&1; then
+  fail "temp marker litter survived the run"
+  ls "$STATE" | sed 's/^/    /'
+else
+  ok "no temp marker litter survived the run"
+fi
 
 echo "--- the rootless drop targets the declared service user ---"
 if [ "$(stub_calls "runuser")" -ge 1 ]; then
