@@ -33,6 +33,20 @@
 #   broken-dependency    a "Unit crucible-pull.service not found." complaint is
 #                        not mistaken for environmental noise
 #                        (mutation: a substring allowlist on "not found")
+#   runner-noise-tolerated  the GitHub runner's own environmental diagnostics
+#                        (host-unit parser notices; unrealized ExecStart store
+#                        paths, observed in CI run 51355775253) are attributed
+#                        to the environment and the gate still reaches a clean
+#                        verdict (mutation: an allowlist covering only the
+#                        sandbox's sysinit.target shape fails the gate on
+#                        every real runner)
+#   runner-noise-boundaries each near-miss of the noise classes keeps failing
+#                        the gate: a removed-option complaint about a rendered
+#                        unit, a different message about a host unit, a
+#                        non-canonical unit, a non-store ExecStart, or a
+#                        different failure reason (mutation: widening a noise
+#                        rule past its demonstrated class into a blanket
+#                        exemption)
 #   verifier-error       a nix-level `error:` line fails the gate even though
 #                        it carries no fatal marker (mutation: dropping the
 #                        error gate)
@@ -349,6 +363,91 @@ if [ "$GATE_RC" -ne 0 ] && ! grep -q "systemd-analyze verify: clean" <<< "$GATE_
   ok "broken-dependency: a broken canonical dependency is not environmental noise"
 else
   fail "broken-dependency: gate accepted a broken dependency edge (rc=$GATE_RC)"
+fi
+
+# --- runner diagnostics tolerated ----------------------------------------
+# The GitHub runner's environment emits diagnostic shapes the development
+# sandbox never does: parser notices about the runner's own installed system
+# units (pulled in by the dependency walk), and "not executable" complaints
+# about ExecStart store paths the gate never built (it renders unit TEXT
+# only). These exact lines, observed in CI run 51355775253, must be
+# attributed to the environment and the gate must still reach a clean
+# verdict. (mutation: an allowlist covering only the sandbox's
+# sysinit.target shape fails the gate on every real runner.)
+C="$(new_case runner-noise-tolerated)"
+{
+  printf '/usr/lib/systemd/system/xfs_scrub_all.service:26: Support for option CPUAccounting= has been removed and it is ignored\n'
+  printf '/usr/lib/systemd/system/system-xfs_scrub.slice:15: Support for option CPUAccounting= has been removed and it is ignored\n'
+  printf '/usr/lib/systemd/system/walinuxagent.service:21: Support for option CPUAccounting= has been removed and it is ignored\n'
+  printf 'crucible.service: Command /nix/store/mw1457l8ykxn122wxvbcbw89d3rhv6gv-podman-5.8.11/bin/podman is not executable: No such file or directory\n'
+  printf 'crucible-pull.service: Command /nix/store/vlff97ssf5rbnsl9awhkg56inhac66ji-crucible-pull is not executable: No such file or directory\n'
+} > "$C/diag.txt"
+printf 'FIX_DIAG_FILE=%s\n' "$C/diag.txt" > "$C/config"
+run_gate "$C"
+if [ "$GATE_RC" -eq 0 ] && grep -q "systemd-analyze verify: clean" <<< "$GATE_OUT"; then
+  ok "runner-noise-tolerated: the runner's environmental diagnostics reach a clean verdict"
+else
+  fail "runner-noise-tolerated: gate rejected runner environmental noise (rc=$GATE_RC): $GATE_OUT"
+fi
+grep -q "CPUAccounting" <<< "$GATE_OUT" \
+  && ok "runner-noise-tolerated: the tolerated lines were still shown as evidence" \
+  || fail "runner-noise-tolerated: the tolerated lines were swallowed"
+# The removed-option notice is a CLASS: the option name comes from the host
+# unit file, which is the runner's, not this gate's. A different option name
+# in the same fixed sentence about a host unit is the same class.
+printf '/usr/lib/systemd/system/walinuxagent.service:21: Support for option MemoryAccounting= has been removed and it is ignored\n' > "$C/diag2.txt"
+printf 'FIX_DIAG_FILE=%s\n' "$C/diag2.txt" > "$C/config"
+run_gate "$C"
+[ "$GATE_RC" -eq 0 ] \
+  && ok "runner-noise-tolerated: another removed-option notice about a host unit is the same class" \
+  || fail "runner-noise-tolerated: a same-class notice with a different option name was rejected (rc=$GATE_RC)"
+
+# --- runner noise boundaries ----------------------------------------------
+# Each near-miss keeps failing the gate: the noise rules are narrow shapes,
+# not blanket exemptions. (mutation: widening a rule past its demonstrated
+# class -- any host-path line, any unit name, any failure reason, any
+# message -- would pass these and hide a real complaint.)
+boundary_case() { # $1 = case name, $2 = diagnostic line
+  local bdir
+  bdir="$(new_case "boundary-$1")"
+  printf '%s\n' "$2" > "$bdir/diag.txt"
+  printf 'FIX_DIAG_FILE=%s\n' "$bdir/diag.txt" > "$bdir/config"
+  run_gate "$bdir"
+}
+boundary_case "removed-option-about-our-own-unit" \
+  "/tmp/x/verify-units.AAAAAA/root/crucible.service:5: Support for option CPUAccounting= has been removed and it is ignored"
+if [ "$GATE_RC" -ne 0 ] && ! grep -q "systemd-analyze verify: clean" <<< "$GATE_OUT"; then
+  ok "runner-noise-boundaries: a removed-option complaint about a unit this gate rendered still fails"
+else
+  fail "runner-noise-boundaries: the host-path rule leaked onto a rendered unit"
+fi
+boundary_case "removed-option-different-message" \
+  "/usr/lib/systemd/system/xfs_scrub_all.service:26: Some other complaint about a host unit"
+if [ "$GATE_RC" -ne 0 ]; then
+  ok "runner-noise-boundaries: a host-unit line that is not the demonstrated sentence still fails"
+else
+  fail "runner-noise-boundaries: the host-path rule is a blanket exemption"
+fi
+boundary_case "not-executable-foreign-unit" \
+  "crucible-odd.service: Command /nix/store/mw1457l8ykxn122wxvbcbw89d3rhv6gv-podman-5.8.11/bin/podman is not executable: No such file or directory"
+if [ "$GATE_RC" -ne 0 ]; then
+  ok "runner-noise-boundaries: a not-executable line about a unit outside the canonical five still fails"
+else
+  fail "runner-noise-boundaries: the not-executable rule is not restricted to canonical units"
+fi
+boundary_case "not-executable-non-store" \
+  "crucible.service: Command /opt/podman/bin/podman is not executable: No such file or directory"
+if [ "$GATE_RC" -ne 0 ]; then
+  ok "runner-noise-boundaries: a non-store ExecStart complaint still fails"
+else
+  fail "runner-noise-boundaries: the not-executable rule tolerates non-store paths"
+fi
+boundary_case "not-executable-other-reason" \
+  "crucible.service: Command /nix/store/mw1457l8ykxn122wxvbcbw89d3rhv6gv-podman-5.8.11/bin/podman is not executable: Permission denied"
+if [ "$GATE_RC" -ne 0 ]; then
+  ok "runner-noise-boundaries: a different failure reason still fails"
+else
+  fail "runner-noise-boundaries: the not-executable rule tolerates other reasons"
 fi
 
 # --- verifier error -------------------------------------------------------

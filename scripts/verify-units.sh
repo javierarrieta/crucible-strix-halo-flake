@@ -146,16 +146,51 @@ in
   builtins.toJSON (lib.mapAttrs (_: u: u.text) units)
 NIXEOF
 
-# The one environmental diagnostic this gate tolerates, observed against the
-# pinned closure (systemd 260.5): that closure carries no NixOS unit graph, so
-# a rendered unit's start job cannot reach `sysinit.target` and the verifier
-# says so for every unit it was handed. The match is exact on purpose — one
-# shape, one target, unit names restricted to the canonical five — because a
-# looser match would also swallow a genuine complaint about a generated unit.
+# The environmental diagnostics this gate tolerates: three narrow shape
+# rules, each restricted to a demonstrated class. Everything else fails
+# loudly -- that is the point of judging the verifier's output line by line.
+#
+# 1. `<unit>: Failed to create <unit>/start: Unit sysinit.target not
+#    found.` (exact match, canonical five only). Observed in the development
+#    sandbox: the pinned closure carries no NixOS unit graph, so a rendered
+#    unit's start job cannot reach sysinit.target and the verifier says so
+#    for every unit it was handed.
+#
+# 2. `/usr/lib/systemd/system/<host unit>:<line>: Support for option
+#    <Name>= has been removed and it is ignored`. Observed on GitHub
+#    runners: the pinned verifier parses the HOST's installed unit files
+#    during the dependency walk (xfs_scrub_all.service,
+#    system-xfs_scrub.slice, walinuxagent.service there). Those units are
+#    not this gate's render and the complaint is the runner image's own. The
+#    option name varies with the host unit file, so the sentence is matched
+#    as a class; the /usr/lib/systemd/system/ prefix is what keeps the rule
+#    from swallowing a removed-option complaint about a unit this gate
+#    rendered (those name the evidence path or a canonical unit).
+#
+# 3. `<unit>: Command /nix/store/<32 chars>-<path> is not executable: No
+#    such file or directory` (canonical five only, exact sentence). This
+#    gate renders unit TEXT and never builds the ExecStart derivations, so
+#    on a machine without the closure the verifier cannot stat the store
+#    paths (observed on GitHub runners for crucible.service's podman and
+#    crucible-pull.service's script). A non-store ExecStart, a
+#    non-canonical unit, or a different failure reason still fails.
 environmental_noise() {
-  local line="$1" unit
+  local line="$1" unit re
+  # Class 1: exact match on the demonstrated sentence, canonical units only.
   for unit in "${UNITS[@]}"; do
     if [ "$line" = "${unit}: Failed to create ${unit}/start: Unit sysinit.target not found." ]; then
+      return 0
+    fi
+  done
+  # Class 2: the fixed parser sentence about a host-installed unit file.
+  re='^/usr/lib/systemd/system/[^/]+:[0-9]+: Support for option [A-Za-z]+=[[:space:]]+has been removed and it is ignored$'
+  if [[ $line =~ $re ]]; then
+    return 0
+  fi
+  # Class 3: an unrealized ExecStart store path, canonical units only.
+  for unit in "${UNITS[@]}"; do
+    re="^${unit//./\\.}: Command /nix/store/[a-z0-9]{32}-[^[:space:]]+ is not executable: No such file or directory$"
+    if [[ $line =~ $re ]]; then
       return 0
     fi
   done
