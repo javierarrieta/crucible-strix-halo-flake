@@ -192,7 +192,80 @@ eval_case "bindAddress with a path separator -> error" err "[]" \
 # case that proves the colon count is not simply "any colon is bad".
 eval_case "full IPv6 literal bind -> ok" ok "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
-     bindAddress = "2001:db8::1"; apiKeyFile = /run/crucible-api-key; }' \
+     bindAddress = "2001:db8::1"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "should-not-match"
+
+# --- malformed IPv6 literals (finding 18) -------------------------------------
+# The old permissive check was [0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*, which accepts
+# ANY colon-rich hex-ish string: ":::", "fe80:::1", "1::2::3" and "::::" all
+# passed and rendered as broken/ambiguous -p specs. A conservative parser
+# must accept only real IPv6 literals: <= 8 groups of 1-4 hex digits, or one
+# "::" compressing zero or more groups (both sides together <= 7 groups).
+eval_case "bindAddress :::: -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "::::"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "not a well-formed host"
+eval_case "bindAddress ::: -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = ":::"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "not a well-formed host"
+eval_case "bindAddress fe80:::1 -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "fe80:::1"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "not a well-formed host"
+eval_case "bindAddress 1::2::3 -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "1::2::3"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "not a well-formed host"
+eval_case "bindAddress 5-hex-digit group -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "12345::1"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "not a well-formed host"
+eval_case "bindAddress 9 full groups -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "1:2:3:4:5:6:7:8:9"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "not a well-formed host"
+eval_case "bindAddress 8 groups plus :: (over-compressed) -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "1:2:3:4:5:6:7::8"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "not a well-formed host"
+# Positive controls for the strict parser: real IPv6 literals must survive.
+eval_case "bindAddress all-zeros :: -> ok" ok "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "::"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "should-not-match"
+eval_case "bindAddress 8 full groups -> ok" ok "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "1:2:3:4:5:6:7:8"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "should-not-match"
+eval_case "bindAddress full expanded ::-form -> ok" ok "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "fe80:0:0:0:0:0:0:1"; apiKeyFile = "/run/crucible-api-key"; }' \
+  "should-not-match"
+
+# --- apiKeyFile is a RUNTIME path string, never a Nix path (finding 1) ------
+# A Nix path literal (/run/crucible-api-key) is copied into the Nix store when
+# it reaches unit text: the SOPS-provisioned key would land world-readable in
+# /nix/store, and the mount would point at the store copy, not the runtime
+# file. The option type must be a string so the path syntax is a type error
+# and hosts are forced to the quoted runtime path.
+eval_case "apiKeyFile as Nix path syntax -> type error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "fd00::1"; apiKeyFile = /run/crucible-api-key; }' \
+  "null or string"
+eval_case "apiKeyFile relative -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "fd00::1"; apiKeyFile = "run/crucible-api-key"; }' \
+  "apiKeyFile must be an absolute runtime path"
+eval_case "apiKeyFile / -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "fd00::1"; apiKeyFile = "/"; }' \
+  "apiKeyFile must be an absolute runtime path"
+# Positive control: the quoted absolute string must keep working (the
+# loopback/API-key assertions above must not regress with the new type).
+eval_case "apiKeyFile quoted absolute string -> ok" ok "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "fd00::1"; apiKeyFile = "/run/crucible-api-key"; }' \
   "should-not-match"
 
 # --- rootless user without a uid ---------------------------------------------
@@ -212,8 +285,10 @@ eval_case "non-root user with uid -> ok" ok \
 
 # A complete README-style rootless declaration must not trip pinned nixpkgs'
 # own user assertions (exactly one of isSystemUser/isNormalUser, non-empty
-# group) when config.assertions is forced, and morphing tmpfiles must keep the
-# directory 0755 while fixing ownership without recursively chmodding to 0755.
+# group) when config.assertions is forced. The rendered tmpfiles rules are
+# checked for BOTH layout modes: versioned keeps the profile dir root-owned
+# (finding 2), unversioned keeps the service user owning the dir its own
+# fetch writes (old contract, preserved).
 user_expr_file="$(mktemp)"
 cat > "$user_expr_file" <<'NIXEOF'
 let
@@ -229,6 +304,7 @@ let
           isSystemUser = true;
           uid = 27002;
           group = "ollama";
+          extraGroups = [ "video" "render" ];
         };
       }
       {
@@ -251,12 +327,45 @@ let
     (m: builtins.match ".*users\\.users\\.ollama.*" m != null)
     failedMessages;
   rules = ev.config.systemd.tmpfiles.rules;
-  zRules = builtins.filter (r: builtins.substring 0 2 r == "Z ") rules;
-  dRules = builtins.filter (r: builtins.substring 0 2 r == "d ") rules;
+  # Only the rules that name the profile dir, in both modes; the exact
+  # serialized arrays are what the shell side pins.
+  pdRule = r: builtins.match ".*/crucible-models/flash-next.*" r != null;
+  pdRulesV = builtins.filter pdRule rules;
+  # The UNVERSIONED render: the role unit's own ExecStartPre fetches as the
+  # service user, so the service user must own the profile dir there.
+  evU = import <nixpkgs/nixos/lib/eval-config.nix> {
+    system = "x86_64-linux";
+    modules = [
+      mod
+      { system.stateVersion = "26.05"; }
+      {
+        users.groups.ollama = { };
+        users.users.ollama = {
+          isSystemUser = true;
+          uid = 27002;
+          group = "ollama";
+        };
+      }
+      {
+        services.crucible = {
+          enable = true;
+          modelsBaseDir = "/var/lib/crucible-models";
+          modelProfile = "flash-next";
+          user = "ollama";
+          download.toVersionedDir = false;
+        };
+      }
+    ];
+  };
+  rulesU = evU.config.systemd.tmpfiles.rules;
+  pdRulesU = builtins.filter pdRule rulesU;
+  # extraGroups is part of the README rootless example (finding 9): the
+  # GPU device groups. The declaration must stay valid with them declared.
+  userGroups = ev.config.users.users.ollama.extraGroups or [ ];
 in
   {
     userAssertions = if userFailures == [] then "clean" else builtins.toJSON userFailures;
-    inherit zRules dRules;
+    inherit pdRulesV pdRulesU userGroups;
   }
 NIXEOF
 sed -i "s|@REPO@|$REPO|g" "$user_expr_file"
@@ -268,14 +377,43 @@ else
   fail "valid rootless declaration tripped a user assertion (rc=$rc):"
   printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
 fi
+# Finding 2: in VERSIONED mode the sync state (versions/, current, markers)
+# is root-owned runtime state the root weights unit writes. tmpfiles must
+# NOT hand it to the service user -- a recursive chown would let the service
+# account replace the very trees and markers that gate what the server is
+# served. The d rule keeps the dir root-owned 0755 (readable by the service
+# account and the rootless container) and no Z rule may exist.
 if [ $rc -eq 0 ] \
-  && grep -qF '"Z /var/lib/crucible-models/flash-next - ollama ollama - -"' <<< "$out" \
-  && grep -qF '"d /var/lib/crucible-models/flash-next 0755 ollama ollama - -"' <<< "$out" \
-  && ! grep -qF '"Z /var/lib/crucible-models/flash-next 0755' <<< "$out"; then
-  ok "tmpfiles Z fixes ownership without changing mode; d owns dir 0755"
+  && grep -qF '"pdRulesV":["d /var/lib/crucible-models/flash-next 0755 root root - -"]' <<< "$out"; then
+  ok "versioned rootless: profile dir stays root-owned, no recursive chown to the service user"
 else
-  fail "tmpfiles rules wrong (rc=$rc):"
+  fail "versioned rootless tmpfiles hand sync state to the service user (rc=$rc):"
   printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
+fi
+# The UNVERSIONED render keeps the old contract: the service user's own
+# ExecStartPre fetch writes the profile dir, so it owns it (d 0755 user)
+# and Z fixes ownership recursively WITHOUT changing modes.
+if [ $rc -eq 0 ] \
+  && grep -qF '"pdRulesU":["d /var/lib/crucible-models/flash-next 0755 ollama ollama - -","Z /var/lib/crucible-models/flash-next - ollama ollama - -"]' <<< "$out"; then
+  ok "unversioned rootless: service user owns the profile dir it fetches into (Z keeps modes)"
+else
+  fail "unversioned rootless tmpfiles lost the service-user ownership (rc=$rc):"
+  printf '%s\n' "$out" | tail -5 | sed 's/^/    /'
+fi
+# Finding 9: the README rootless example declares the GPU device groups;
+# the declaration above carries them and must render them through.
+if [ $rc -eq 0 ] && grep -qF '"userGroups":["video","render"]' <<< "$out"; then
+  ok "rootless declaration carries the video/render device groups"
+else
+  fail "rootless declaration does not carry video/render extraGroups (rc=$rc)"
+fi
+# ...and the README's complete rootless example must actually say so, or the
+# docs keep telling operators to declare a user that cannot see /dev/kfd or
+# /dev/dri. Fixture check on the doc itself.
+if sed -n '/^users.users.ollama = {/,/^};/p' README.md | grep -qF 'extraGroups = [ "video" "render" ];'; then
+  ok "README rootless example declares the video/render device groups"
+else
+  fail "README rootless example is missing the video/render extraGroups"
 fi
 
 # --- revision, profile, retention --------------------------------------------

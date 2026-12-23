@@ -48,6 +48,10 @@ users.users.ollama = {
   isSystemUser = true;
   uid = 27002;
   group = "ollama";
+  # GPU device access for the rootless runtime: /dev/kfd and the /dev/dri
+  # render nodes belong to the video/render groups on NixOS, and rootless
+  # podman passes the user's supplementary GIDs through (keep-groups).
+  extraGroups = [ "video" "render" ];
 };
 
 services.crucible = {
@@ -69,12 +73,16 @@ first weight load plus the engine load (minutes), not to the transfer.
 With a non-root `user`, the module also handles what rootless podman needs:
 linger, subuid/subgid ranges, the setuid `newuidmap`/`newgidmap` wrappers,
 `$HOME` (`podmanHome`) and `XDG_RUNTIME_DIR`, and ownership of the weights
-directories (tmpfiles preserve existing modes while fixing ownership). You
-still supply a valid NixOS user declaration — exactly one of
+directories (in the unversioned layout tmpfiles preserve existing modes
+while fixing ownership; in the versioned layout the weights stay root-owned
+and world-readable — the service account reads them, it does not own them).
+You still supply a valid NixOS user declaration — exactly one of
 `isSystemUser`/`isNormalUser`, a `uid`, and a non-empty `group` with the
-group declared, as in the snippet above — plus device-group access for
-`/dev/kfd` and `/dev/dri`. The module asserts this at eval time with a
-diagnostic showing the complete example.
+group declared, as in the snippet above — plus the host supplementary
+groups that own `/dev/kfd` and `/dev/dri` (`video` and `render` on NixOS,
+declared via `extraGroups` as above; without them the rootless runtime
+cannot see the GPU). The module asserts the user declaration at eval time
+with a diagnostic showing the complete example.
 
 ## 3. Options (`services.crucible.*`)
 
@@ -90,7 +98,7 @@ diagnostic showing the complete example.
 | `profiles` | attrsOf profile, the built-in catalog | The 13 built-ins from `nixos/profiles.json` as an **additive catalog**: a host definition merges in field-by-field over the built-in one, `environment` merges per key, and hosts may add new entries — see [Built-in profiles](#4-built-in-profiles). Fields per entry: `label`, `repo`, `revision`, `exclude`, `environment`, `serveArgs`. A profile `revision` must be one safe path component (full commit sha or simple tag; no `/`, no leading `.`, no whitespace); the eval-time assertion enforces this when that profile is the active target revision (see [Weights lifecycle](#5-weights-lifecycle)). |
 | `port` | int, 8790 | Host port for the OpenAI-compatible endpoint (upstream default; deliberately not halogen's 8731). |
 | `bindAddress` | str, `"127.0.0.1"` | Address the published port binds. Loopback means `127.0.0.1`, `::1` (bracketed or bare), or `localhost`; IPv6 literals are bracketed in the `-p` spec automatically. See [Security](#6-security). |
-| `apiKeyFile` | null or path, `null` | SOPS-provisioned key file mounted read-only and passed as `--api-key-file`; required when `bindAddress` is not loopback. |
+| `apiKeyFile` | null or str, `null` | SOPS-provisioned key file mounted read-only and passed as `--api-key-file`; required when `bindAddress` is not loopback. A **runtime** path string — write it quoted (`apiKeyFile = "/run/crucible-api-key";`), never a Nix path literal, which would copy the key into the world-readable Nix store; an absolute path other than `/` is asserted at eval time. |
 | `download.enable` | bool, true | Host-side `hf download` of the pinned revision into the versioned layout. |
 | `download.repo` | null or str, `null` | Override the active profile's repo. |
 | `download.revision` | null or str, `null` | Override the active profile's pinned revision. Must be non-empty and a safe single path component matching `[A-Za-z0-9][A-Za-z0-9._-]*` when set (full commit sha or simple tag; no `/` refs, no leading `.`, no whitespace; eval error otherwise): pinned revisions are the point, and revisions name directories under `versions/`. `scripts/bump-crucible.sh` resolves branch/tag refs to commit shas. Leave null to use the active profile's revision. |
@@ -324,7 +332,10 @@ rely on it.**
   `localhost`; anything else is a routable bind and requires `apiKeyFile`,
   asserted at eval time.
 - **The key file, and who may own it.** `apiKeyFile` is provisioned by SOPS on
-  the host, mounted read-only, and passed as `--api-key-file`. With a key
+  the host, mounted read-only, and passed as `--api-key-file`. It is a
+  runtime path string: write it quoted (`"/run/crucible-api-key"`), because a
+  Nix path literal would be copied into the Nix store with the key inside.
+  With a key
   file, every request except `GET /health` needs the key, even with the
   container switch set. The server **refuses a key file owned by another user
   and exits 78**; under rootless podman the container's `root` maps to the

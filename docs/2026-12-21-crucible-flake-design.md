@@ -74,7 +74,7 @@ Mirrors `services.halogenFlash.*` so both modules read alike:
 | `profiles` | attrsOf profile | Built-ins merged with host overrides; a host can add new entries (new family/pack). Fields: `label`, `repo`, `revision`, `exclude`, `environment`, `serveArgs`. |
 | `port` | int, 8790 | Host port for the OpenAI-compatible endpoint (upstream default; deliberately not halogen's 8731). |
 | `bindAddress` | str, `"127.0.0.1"` | Address the published port binds. See "Security". |
-| `apiKeyFile` | null or path | SOPS-provisioned key file mounted read-only; required when `bindAddress` is not loopback. |
+| `apiKeyFile` | null or str | SOPS-provisioned key file mounted read-only; required when `bindAddress` is not loopback. A runtime path string (quoted), never a Nix path literal — the latter would copy the key into the world-readable store; absolute path other than `/` asserted at eval time. |
 | `download.enable` | bool, true | Host-side `hf download` of the pinned revision into the versioned layout. |
 | `download.repo` / `download.revision` | str | Default from the active profile; explicit values override. `revision` must be non-empty and a safe single path component matching `[A-Za-z0-9][A-Za-z0-9._-]*` when set (full commit sha or simple tag; no `/`, no leading `.`, no whitespace; eval error otherwise): success criterion 3 mandates pinned revisions, revisions name directories under `versions/`, and upstream's floating-`main` catalog entries are pinned to captured commit shas (see Built-in profiles). `scripts/bump-crucible.sh` resolves refs to shas. |
 | `download.toVersionedDir` | bool, true | Versioned layout with `current` symlink (see below). `false` = mount the profile dir directly; the role unit's `ExecStartPre` fetches it (blocking, halogen's unversioned pattern) and the intent file and path unit are not emitted. |
@@ -286,7 +286,10 @@ upstream's DOCKER.md; `--replace` is halogen's module practice (it appears
 nowhere in DOCKER.md):
 
 - `--device /dev/kfd --device /dev/dri` (GPU/GTT access)
-- `--group-add keep-groups` (rootless podman passes host video/render GIDs)
+- `--group-add keep-groups` (rootless podman passes host video/render GIDs;
+  the service user must be in the `video`/`render` groups that own
+  `/dev/kfd` and `/dev/dri` — the README's rootless example declares them
+  via `extraGroups`)
 - `--ipc=host`, `--ulimit memlock=-1:-1`, `--security-opt seccomp=unconfined`
 - `--replace` on start (backstop against a survivor holding the name)
 - rootless: `User = cfg.user`, `HOME = podmanHome`,
@@ -295,8 +298,13 @@ nowhere in DOCKER.md):
   requires a valid declared user when `user != "root"`: the user must exist,
   have a non-null uid, have exactly one of isSystemUser/isNormalUser true,
   and a non-empty group, with the complete example in the diagnostic).
-  tmpfiles fixes ownership recursively without changing modes (`Z
-  <profileDir> - ...`), while the directory itself stays `0755`.
+  tmpfiles ownership of the profile dir depends on who writes it: in the
+  VERSIONED layout the root weights unit owns the whole tree, so the dir
+  stays root-owned `0755` (world-readable for the rootless runtime, never
+  writable by the service account — it must not be able to replace the
+  versioned sync state); only in the UNVERSIONED layout, where the role
+  unit's own ExecStartPre fetch runs as the service user, does tmpfiles
+  fix ownership recursively without changing modes (`Z <profileDir> - ...`).
 - `LimitMEMLOCK=infinity` on the unit (systemd raises it as root before
   switching to `User=`)
 - `Restart = on-failure`, `RestartSec = 30`, no `StartLimit*` (bounded
@@ -377,7 +385,10 @@ inside a container — we do not rely on it:
 - Default `bindAddress = "127.0.0.1"`: loopback publish only, no key, safe.
 - `bindAddress` on a routable address requires `apiKeyFile`. Loopback means
   `127.0.0.1`, `::1`, or `localhost`; the requirement is asserted at eval
-  time. The file is provisioned by SOPS on the host, mounted read-only, and
+  time, and `bindAddress` itself is validated as a host (IPv4, hostname, or
+  a well-formed bare/bracketed IPv6 literal — never a host:port pair, an
+  empty string, or a malformed literal like `:::`). The file is provisioned
+  by SOPS on the host, mounted read-only, and
   passed as `--api-key-file`. With a key file, every request except
   `GET /health` needs the key, even with the container switch set.
 - `CRUCIBLE_ALLOWED_HOSTS` is set to loopback names by default (DNS

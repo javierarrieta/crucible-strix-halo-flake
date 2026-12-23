@@ -114,7 +114,25 @@ let
       # would corrupt the -p spec.
       noBadChars = builtins.match "[A-Za-z0-9.:_-]*" b != null;
       isIPv4OrHostname = builtins.match "[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?" b != null;
-      isIPv6Literal = builtins.match "[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*" b != null;
+      # A conservative IPv6 literal parser: NixOS has no eval-time address
+      # helper to lean on, and the previous permissive
+      # [0-9A-Fa-f:.]*:[0-9A-Fa-f:.]* accepted ANY colon-rich hex-ish
+      # string -- ":::", "fe80:::1", "1::2::3" and "::::" all passed and
+      # rendered as broken -p specs. The rules here are the real ones: up to
+      # 8 groups of 1-4 hex digits separated by single colons, or at most
+      # one "::" compressing one or more all-zero groups (both sides
+      # together at most 7 groups). A dotted-quad IPv4-mapped tail
+      # (::ffff:192.0.2.1) is rejected too: no documented crucible bind
+      # needs one, and accepting it would widen the parser past what this
+      # module can verify.
+      hexGroup = g: builtins.match "[0-9A-Fa-f]{1,4}" g != null;
+      # One side of a "::" split (or the whole address without one): the
+      # colon-separated run of groups. builtins.split interleaves [] capture
+      # markers, so keep only the string fields; an empty run is zero groups.
+      sideGroups =
+        run:
+        if run == "" then [ ] else builtins.filter builtins.isString (builtins.split ":" run);
+      halves = builtins.filter builtins.isString (builtins.split "::" b);
     in
     b != ""
     && noBadChars
@@ -122,7 +140,20 @@ let
       if bindAddressColonCount == 0 then isIPv4OrHostname
       # Exactly one colon is a host:port pair, which this option is not.
       else if bindAddressColonCount == 1 then false
-      else isIPv6Literal
+      else if builtins.length halves == 1 then
+        # No "::": the full form, exactly 8 hex groups.
+        let groups = sideGroups b; in
+        builtins.length groups == 8 && builtins.all hexGroup groups
+      else if builtins.length halves == 2 then
+        # One "::": both sides are valid group runs and together name at most
+        # 7 groups, since "::" stands for at least one.
+        let
+          l = sideGroups (builtins.elemAt halves 0);
+          r = sideGroups (builtins.elemAt halves 1);
+        in
+        builtins.all hexGroup l && builtins.all hexGroup r
+        && builtins.length l + builtins.length r <= 7
+      else false
     );
 
   # Rootless podman needs the setuid newuidmap/newgidmap: same reasoning as
@@ -1252,8 +1283,9 @@ in
     };
 
     apiKeyFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr lib.types.str;
       default = null;
+      example = "/run/crucible-api-key";
       description = ''
         SOPS-provisioned API key file, mounted read-only and passed as
         --api-key-file. Required when bindAddress is not loopback. With a key
@@ -1262,6 +1294,14 @@ in
         owned by another user (exit 78); under rootless podman the container
         user root maps to the host user, so the module never passes --user and
         the file must be owned by the service user.
+
+        A RUNTIME path string, written quoted:
+        `apiKeyFile = "/run/crucible-api-key";`. Deliberately not a Nix
+        path: a path literal (/run/crucible-api-key) is copied into the Nix
+        store when it reaches the unit text, which would put the provisioned
+        key world-readable in /nix/store and mount the store copy instead of
+        the runtime file. An absolute path other than / is asserted at eval
+        time.
       '';
     };
 
@@ -1417,17 +1457,22 @@ in
         ++ [
           {
             assertion = !cfg.enable || bindAddressIsWellFormed;
-            message = "services.crucible.bindAddress ${lib.generators.toPretty {} cfg.bindAddress} is not a well-formed host. Give a host only (127.0.0.1, localhost, 0.0.0.0, ::1, [::1], 2001:db8::1) -- never a host:port pair, because the port comes from services.crucible.port, and never an empty string, which podman reads as 'publish on every interface'.";
+            message = "services.crucible.bindAddress ${lib.generators.toPretty {} cfg.bindAddress} is not a well-formed host. Give a host only (127.0.0.1, localhost, 0.0.0.0, ::1, [::1], 2001:db8::1) -- never a host:port pair, because the port comes from services.crucible.port; never an empty string, which podman reads as 'publish on every interface'; and never a malformed IPv6 literal like \":::\" (at most one \"::\", at most 8 groups of 1-4 hex digits).";
           }
           {
             assertion = !cfg.enable || isLoopbackBind || cfg.apiKeyFile != null;
             message = "services.crucible: bindAddress ${lib.generators.toPretty {} cfg.bindAddress} is not loopback (127.0.0.1, ::1, [::1], localhost); set services.crucible.apiKeyFile to a SOPS-provisioned key file, or bind loopback.";
           }
+          {
+            assertion = !cfg.enable || cfg.apiKeyFile == null
+              || (lib.hasPrefix "/" cfg.apiKeyFile && cfg.apiKeyFile != "/");
+            message = "services.crucible.apiKeyFile must be an absolute runtime path other than /: it is mounted into the container verbatim, so an empty or relative value would mount the wrong host path, and a Nix path literal would copy the provisioned key into the world-readable Nix store. Use a quoted string, e.g. apiKeyFile = \"/run/crucible-api-key\";";
+          }
           # Guarded attrsOf lookup (nixpkgs convention): an undeclared user
           # must produce this diagnostic, not an "attribute missing" crash.
           {
             assertion = !cfg.enable || cfg.user == "root" || rootlessUserComplete;
-            message = "services.crucible: user ${lib.generators.toPretty {} cfg.user} has no declared uid or an incomplete NixOS user declaration. Rootless podman needs XDG_RUNTIME_DIR=/run/user/<uid> and tmpfiles needs a real group; declare, e.g., users.groups.${cfg.user} = { }; users.users.${cfg.user} = { isSystemUser = true; uid = 27002; group = \"${cfg.user}\"; }; (llm01 uses 27002 for ollama).";
+            message = "services.crucible: user ${lib.generators.toPretty {} cfg.user} has no declared uid or an incomplete NixOS user declaration. Rootless podman needs XDG_RUNTIME_DIR=/run/user/<uid> and tmpfiles needs a real group; declare, e.g., users.groups.${cfg.user} = { }; users.users.${cfg.user} = { isSystemUser = true; uid = 27002; group = \"${cfg.user}\"; extraGroups = [ \"video\" \"render\" ]; }; -- the extraGroups carry the /dev/kfd and /dev/dri device access the rootless runtime needs (llm01 uses 27002 for ollama).";
           }
           {
             assertion = !cfg.enable || cfg.download.revision == null || cfg.download.revision != "";
@@ -1632,9 +1677,11 @@ in
     # Rootless mode support: linger keeps /run/user/<uid> alive for podman,
     # subuid/subgid ranges are REQUIRED by rootless podman (auto-allocation
     # only defaults on for isNormalUser — a system user like ollama needs
-    # this), and tmpfiles gives the user ownership of its storage and the
-    # weights (Z also fixes ownership of a pre-fetched tree). Same block as
-    # halogen's, with the profile dir instead of the flat models dir.
+    # this), and tmpfiles gives the user ownership of its storage. The
+    # weights dir ownership is layout-dependent (see the rules below):
+    # root-owned in the versioned layout, service-user-owned in the
+    # unversioned one. Same block as halogen's, with the profile dir
+    # instead of the flat models dir.
     (lib.mkIf (cfg.enable && cfg.user != "root") {
       users.users.${cfg.user} = {
         linger = true;
@@ -1659,11 +1706,26 @@ in
           config.users.users.${cfg.user}.group
         } - -"
         "d ${cfg.podmanHome} 0750 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+      ]
+      # Who owns the weights directory depends on who writes it.
+      # VERSIONED mode: the root weights-sync unit owns everything under
+      # profileDir -- versions/, the current symlink and the completion
+      # markers are root-written sync state. Handing them to the service
+      # user would let that account replace the very trees and markers that
+      # gate what the server is served, so the directory stays root-owned
+      # 0755: world-readable, which is what the rootless container needs to
+      # read the weights, and NOT writable by the service account.
+      # UNVERSIONED mode: the role unit's own ExecStartPre fetch runs as the
+      # service user, so there the service user owns the directory, and Z
+      # fixes ownership recursively while mode '-' leaves existing modes
+      # alone: forcing 0755 recursively here would make the weights and
+      # .cache world-readable (and directories world-executable).
+      ++ lib.optionals (!versionedActive) [
         "d ${profileDir} 0755 ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
-        # Z fixes ownership recursively but mode '-' leaves existing modes
-        # alone: forcing 0755 recursively here would make the weights and
-        # .cache world-readable (and directories world-executable).
         "Z ${profileDir} - ${cfg.user} ${config.users.users.${cfg.user}.group} - -"
+      ]
+      ++ lib.optionals versionedActive [
+        "d ${profileDir} 0755 root root - -"
       ];
     })
     (lib.mkIf (cfg.enable && cfg.metricsTextfileDir != "" && !versionedActive) {
