@@ -130,6 +130,27 @@ grep -q -- 'CRUCIBLE_ALLOWED_HOSTS=localhost,127.0.0.1,\[::1\]' <<< "$R" \
   && ok "allowed-hosts default emitted" || fail "allowed-hosts default missing"
 grep -q -- '/models --host 0.0.0.0 --port 8790' <<< "$R" \
   && ok "serve argv: pack path + --host 0.0.0.0 --port" || fail "serve argv wrong"
+# The profile's serveArgs must reach the rendered ExecStart: the catalog's
+# serveArgs for the role unit's profile (the harness default, flash-next)
+# follow `--port 8790` verbatim and end the line (this render mounts no key
+# file). Dropping the serveArgs term from the role unit's argv must fail
+# here. Read the expectation from the same catalog file the module reads —
+# never a second hardcoded copy.
+SERVE_ARGS="$(nix-instantiate --eval --raw --expr "
+  let catalog = builtins.fromJSON (builtins.readFile \"$REPO/nixos/profiles.json\");
+  in builtins.concatStringsSep \" \" catalog.\"flash-next\".serveArgs
+" 2>/dev/null)"
+if [ -z "$SERVE_ARGS" ]; then
+  fail "could not read flash-next serveArgs from the catalog"
+else
+  SFR="$(render "rev = \"$REV_A\"; profile = \"flash-next\"")"
+  ES="$(printf '%s\n' "$SFR" | sed -n 's/^CRUCIBLE_CFG_ExecStart=//p')"
+  case "$ES" in
+    *"/models --host 0.0.0.0 --port 8790 $SERVE_ARGS")
+      ok "profile serveArgs reach the rendered ExecStart verbatim" ;;
+    *) fail "serveArgs missing or misplaced in ExecStart (want them after --port 8790): $ES" ;;
+  esac
+fi
 # A `$` in an extraRunArg must be rendered as `$$` in ExecStart, or systemd
 # expands it as an environment variable before podman ever sees the argv.
 EXA="$(render "rev = \"$REV_A\"; extraRunArgs = [ \"a\$b\" ]")"
