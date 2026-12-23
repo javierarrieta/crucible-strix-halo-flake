@@ -477,6 +477,41 @@ eval_case "versionsToKeep = 1 -> ok" ok "[]" \
      download.versionsToKeep = 1; }' \
   "should-not-match"
 
+# --- served model ID (modelName) ---------------------------------------------
+# The ID clients send in the model field: one safe token, and never both
+# modelName and a serveArgs --model-id (the rendered argv would carry two).
+eval_case "modelName empty -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     modelName = ""; }' \
+  "safe served model ID"
+eval_case "modelName with space -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     modelName = "my model"; }' \
+  "safe served model ID"
+eval_case "modelName leading dash -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     modelName = "-flag"; }' \
+  "safe served model ID"
+eval_case "modelName with slash -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     modelName = "a/b"; }' \
+  "safe served model ID"
+eval_case "modelName + serveArgs --model-id -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     modelName = "hy4-flash";
+     profiles.flash-next.serveArgs = [ "--model-id" "other" ]; }' \
+  "both name a --model-id"
+# serveArgs carrying --model-id alone is the raw-argv escape hatch and must
+# keep working when modelName is null.
+eval_case "serveArgs --model-id without modelName -> ok" ok "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     profiles.flash-next.serveArgs = [ "--model-id" "other" ]; }' \
+  "should-not-match"
+eval_case "valid modelName -> ok" ok "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     modelName = "qwen3.8-flash-next"; }' \
+  "should-not-match"
+
 # --- the unpinned-image warning fires in BOTH pull modes ---------------------
 # With pull off the role units run cfg.image directly, so an unpinned image is
 # equally dangerous there; a gate on pull.enable stayed silent exactly when

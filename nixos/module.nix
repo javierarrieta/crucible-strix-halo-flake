@@ -1265,7 +1265,9 @@ let
         # The image's entrypoint is `crucible serve`; the first argument is
         # the pack directory. --host 0.0.0.0 is required in the container
         # (docs/DOCKER.md). Profile serveArgs come after, so a host profile
-        # can add tuning; --port must equal the published container port.
+        # can add tuning; modelName (when set) renders --model-id after
+        # serveArgs, and the conflict assertion keeps the pair from naming
+        # two IDs; --port must equal the published container port.
         ++ [
           runImage
           "/models"
@@ -1275,6 +1277,7 @@ let
           (toString cfg.port)
         ]
         ++ profileEntry.serveArgs
+        ++ lib.optionals (cfg.modelName != null) [ "--model-id" cfg.modelName ]
         ++ lib.optionals (cfg.apiKeyFile != null) [
           "--api-key-file"
           "/run/crucible-api-key"
@@ -1469,6 +1472,23 @@ in
       description = "Host port for the OpenAI-compatible endpoint (upstream's default; deliberately not halogen's 8731).";
     };
 
+    modelName = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        The base model ID the OpenAI-compatible API serves (upstream's
+        `--model-id NAME`). null (the default) keeps upstream behaviour:
+        the first ID is the detected model name (e.g. `qwen3.8-flash-next`),
+        falling back to `crucible`, and the server also accepts `crucible`
+        and the family short aliases. A non-null value must be one safe
+        token ([A-Za-z0-9][A-Za-z0-9._-]*): it is client-visible and is
+        rendered verbatim into the role unit's argv. Do not also pass
+        --model-id through profiles.<name>.serveArgs -- that combination
+        is an eval error; serveArgs alone remains the per-profile escape
+        hatch.
+      '';
+    };
+
     bindAddress = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1";
@@ -1648,6 +1668,18 @@ in
           # no traversal. The empty name is left to the known-profile
           # assertion, whose message lists the available profiles.
           profileIsSafe = builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" cfg.modelProfile != null;
+          # The served model ID is client-visible text rendered verbatim
+          # into the role unit's argv, so it gets the same one-safe-token
+          # charset as revisions and profile names.
+          modelNameIsSafe = cfg.modelName != null
+            && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" cfg.modelName != null;
+          # The serveArgs-conflict check needs the active profile resolved;
+          # an unknown profile is reported by the modelProfile assertion
+          # alone, not by an early profile lookup throw (same guard as
+          # revisionCheckable).
+          modelNameCheckable = builtins.hasAttr cfg.modelProfile cfg.profiles;
+          serveArgsCarryModelId =
+            builtins.any (a: lib.hasPrefix "--model-id" a) profileEntry.serveArgs;
         in
         lib.optionals (halogenTreeVisible) [
           {
@@ -1690,6 +1722,14 @@ in
           {
             assertion = !cfg.enable || cfg.modelProfile == "" || profileIsSafe;
             message = "services.crucible: modelProfile ${lib.generators.toPretty {} cfg.modelProfile} is not a safe single path component (must match [A-Za-z0-9][A-Za-z0-9._-]*: no '/', no leading '.', no whitespace). Profile names are interpolated into the weights directory (<modelsBaseDir>/<modelProfile>/versions), so a host-added catalog key must be one safe name.";
+          }
+          {
+            assertion = !cfg.enable || cfg.modelName == null || modelNameIsSafe;
+            message = "services.crucible.modelName ${lib.generators.toPretty {} cfg.modelName} is not a safe served model ID (must match [A-Za-z0-9][A-Za-z0-9._-]*: the base ID clients send in the model field and /v1/models lists, rendered verbatim into the role unit's argv; no whitespace, no '/', no leading '-').";
+          }
+          {
+            assertion = !cfg.enable || cfg.modelName == null || !modelNameCheckable || !serveArgsCarryModelId;
+            message = "services.crucible: modelName and the active profile's serveArgs both name a --model-id; pick one. modelName is the declared served ID (rendered after serveArgs); leaving it null lets profiles.<name>.serveArgs carry --model-id as raw argv.";
           }
           {
             assertion = !cfg.enable || (lib.hasPrefix "/" cfg.modelsBaseDir && cfg.modelsBaseDir != "/");

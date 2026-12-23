@@ -616,6 +616,46 @@ else
   fail "openFirewall=true did not open cfg.port: $(grep '^FIREWALL_ALLOWED_TCP=' <<< "$RF_ON")"
 fi
 
+# --- served model ID (modelName) ---------------------------------------------
+# services.crucible.modelName must render `--model-id NAME` into the role
+# unit's serve argv -- after the profile serveArgs and before --api-key-file
+# -- and null (the default) must render no --model-id at all. Dropping the
+# term, or moving it before serveArgs, must fail here. The name is static
+# text: with modelName set, the unit text must stay byte-identical across
+# revision bumps like every other unit.
+MNR="$(render "rev = \"$REV_A\"; modelName = \"hy4-flash\"")"
+if [ -z "$MNR" ]; then
+  fail "modelName render failed to evaluate"
+else
+  MES="$(printf '%s\n' "$MNR" | sed -n 's/^CRUCIBLE_CFG_ExecStart=//p')"
+  case "$MES" in
+    *"/models --host 0.0.0.0 --port 8790 $SERVE_ARGS --model-id hy4-flash"*)
+      ok "modelName renders --model-id after the profile serveArgs" ;;
+    *) fail "modelName not rendered after serveArgs (want '$SERVE_ARGS --model-id hy4-flash'): $MES" ;;
+  esac
+  MNA="$(render "rev = \"$REV_A\"; modelName = \"hy4-flash\"; apiKeyFile = \"$KEYFILE_HOST\"")"
+  ESA="$(printf '%s\n' "$MNA" | sed -n 's/^CRUCIBLE_CFG_ExecStart=//p')"
+  case "$ESA" in
+    *"--model-id hy4-flash --api-key-file /run/crucible-api-key"*)
+      ok "modelName sits before --api-key-file" ;;
+    *) fail "modelName/api-key-file order wrong: $ESA" ;;
+  esac
+  MNN="$(render "rev = \"$REV_A\"")"
+  ESN="$(printf '%s\n' "$MNN" | sed -n 's/^CRUCIBLE_CFG_ExecStart=//p')"
+  case "$ESN" in
+    *--model-id*) fail "modelName=null must not render --model-id: $ESN" ;;
+    *) ok "no --model-id when modelName is null" ;;
+  esac
+  MNU="$(units_of "$MNR")"
+  MNB="$(units_of "$(render "rev = \"$REV_B\"; modelName = \"hy4-flash\"")")"
+  if [ "$MNU" = "$MNB" ]; then
+    ok "unit text stays byte-identical across revisions with modelName set"
+  else
+    fail "unit text changed across a revision bump with modelName set"
+    diff <(printf '%s\n' "$MNU") <(printf '%s\n' "$MNB")
+  fi
+fi
+
 echo
 if [ $status -eq 0 ]; then echo "ALL PASS"; else echo "FAILURES PRESENT"; fi
 exit $status

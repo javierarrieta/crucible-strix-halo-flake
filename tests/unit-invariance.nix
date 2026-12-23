@@ -24,6 +24,10 @@
   apiKeyFile ? null,
   extraRunArgs ? [ ],
   exclude ? [ ],
+  # Host-level served model ID (services.crucible.modelName): rendered as
+  # `--model-id NAME` in the role unit's serve argv. null leaves upstream's
+  # default (the detected model name) in place.
+  modelName ? null,
   modelsBaseDir ? "/var/lib/crucible-models",
   # Host-level `environment` entries, merged over the active profile's. Used
   # to pin the merge precedence: a host key that collides with a profile key
@@ -61,6 +65,8 @@ let
           if bind != null then { bindAddress = bind; } else { }
         ) // (if apiKeyFile != null then { inherit apiKeyFile; } else { }) // (
           if extraRunArgs != [ ] then { inherit extraRunArgs; } else { }) // (
+          if modelName != null then { inherit modelName; } else { }
+        ) // (
           if envOverride != { } then { environment = envOverride; } else { }
         ) // (if openFirewall != null then { openFirewall = openFirewall; } else { });
       }

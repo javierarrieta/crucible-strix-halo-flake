@@ -97,6 +97,7 @@ with a diagnostic showing the complete example.
 | `modelProfile` | str, `""` | Selects one built-in (or host-defined) profile. Unknown **or unset** name = eval error listing the available ones. |
 | `profiles` | attrsOf profile, the built-in catalog | The 13 built-ins from `nixos/profiles.json` as an **additive catalog**: a host definition merges in field-by-field over the built-in one, `environment` merges per key, and hosts may add new entries — see [Built-in profiles](#4-built-in-profiles). Fields per entry: `label`, `repo`, `revision`, `exclude`, `environment`, `serveArgs`. A profile `revision` must be one safe path component (full commit sha or simple tag; no `/`, no leading `.`, no whitespace); the eval-time assertion enforces this when that profile is the active target revision (see [Weights lifecycle](#5-weights-lifecycle)). |
 | `port` | int, 8790 | Host port for the OpenAI-compatible endpoint (upstream default; deliberately not halogen's 8731). |
+| `modelName` | null or str, `null` | The base model ID the OpenAI-compatible API serves (upstream's `--model-id`). `null` keeps upstream's default: the detected model name (e.g. `qwen3.8-flash-next`), the `crucible` fallback, plus the family short aliases. A non-null value must be one safe token (`[A-Za-z0-9][A-Za-z0-9._-]*`); combining it with `--model-id` in `profiles.*.serveArgs` is an eval error. |
 | `bindAddress` | str, `"127.0.0.1"` | Address the published port binds. Loopback means `127.0.0.1`, `::1` (bracketed or bare), or `localhost`; IPv6 literals are bracketed in the `-p` spec automatically. See [Security](#6-security). |
 | `apiKeyFile` | null or str, `null` | SOPS-provisioned key file mounted read-only and passed as `--api-key-file`; required when `bindAddress` is not loopback. A **runtime** path string — write it quoted (`apiKeyFile = "/run/crucible-api-key";`), never a Nix path literal, which would copy the key into the world-readable Nix store; an absolute path other than `/` is asserted at eval time. |
 | `download.enable` | bool, true | Host-side `hf download` of the pinned revision into the versioned layout. |
@@ -372,7 +373,9 @@ message names the constraint. The assert first checks that the
 when halogen is not wired in — and `nixos-configurations` wires both flakes as
 inputs, so on a real host the assert has teeth. The port defaults differ (8790
 vs 8731) so a double-enable would not even collide on the port, but it is this
-assert, not the port difference, that makes the double-enable fail.
+assert, not the port difference, that makes the double-enable fail. For a
+drop-in cutover, set `port = 8731` and `modelName` to the ID your halogen
+clients already send; the served ID is otherwise the detected model name.
 
 ## 8. DeepSeek: a larger host commitment
 
