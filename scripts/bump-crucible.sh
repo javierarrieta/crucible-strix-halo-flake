@@ -338,10 +338,18 @@ check_profiles() {
   # swallow jq's exit status, so a catalog jq cannot fully read (a non-object
   # entry, a field of the wrong type) would iterate zero rows and --check
   # would report "every pin verified". Any jq failure is a tooling error.
-  listing="$(jq -r 'to_entries[] | [.key, (.value.repo // ""), (.value.revision // "")] | @tsv' "$PROFILES")" \
+  #
+  # The delimiter is \u001f (unit separator), NOT a tab. IFS treats a tab as
+  # whitespace, and bash collapses a run of IFS whitespace into a single
+  # separator, so an entry missing `repo` renders as `name<TAB><TAB>sha` and
+  # the loop binds the SHA into `repo` with an empty revision. That happened to
+  # land on the safe UNVERIFIED branch by accident (the empty revision tripped
+  # the guard below), but the alignment was luck and the reported fields were
+  # wrong. A non-whitespace delimiter preserves empty fields exactly.
+  listing="$(jq -r 'to_entries[] | [.key, (.value.repo // ""), (.value.revision // "")] | join("\u001f")' "$PROFILES")" \
     || die "could not read the catalog entries from $PROFILES"
 
-  while IFS=$'\t' read -r name repo rev; do
+  while IFS=$'\x1f' read -r name repo rev; do
     [ -n "$name" ] || continue
     if [ -z "$repo" ] || [ -z "$rev" ]; then
       echo "  UNVERIFIED: $name has no repo or revision field" >&2
@@ -364,10 +372,18 @@ check_profiles() {
             CHECK_UNVERIFIED=1
           else
             live="$(jq -r '.sha // empty' < "$HTTP_BODY")"
-            if [ "$live" = "$rev" ]; then
+            if [ -z "$live" ]; then
+              # A JSON object with no .sha -- an empty {} body, or a truncated
+              # transfer that still parsed as an object. The endpoint answered
+              # nothing about the pin, which is the same tooling anomaly as the
+              # non-JSON body above: UNVERIFIED (exit 2), never UNRESOLVABLE
+              # (exit 1). Only a DEFINITE different sha means the pin is gone.
+              echo "  UNVERIFIED: $name@$rev -- revision endpoint returned no sha (http 200)" >&2
+              CHECK_UNVERIFIED=1
+            elif [ "$live" = "$rev" ]; then
               echo "  ok(sha): $name@$rev still resolves"
             else
-              echo "  UNRESOLVABLE: $name is pinned to $rev but $repo resolves that revision to ${live:-no sha}" >&2
+              echo "  UNRESOLVABLE: $name is pinned to $rev but $repo resolves that revision to $live" >&2
               CHECK_FAILED=1
             fi
           fi

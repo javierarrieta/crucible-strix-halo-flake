@@ -169,6 +169,31 @@ eval_case "[::1] bracketed bind without key -> ok" ok "[]" \
   '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
      bindAddress = "[::1]"; }' \
   "should-not-match"
+# A malformed bindAddress must fail at eval, not render a broken -p spec. The
+# empty string is the dangerous one: podman reads "-p :8790:8790" as "publish
+# on every interface" rather than rejecting it, so the old module would have
+# silently exposed the endpoint on all interfaces (the loopback assertion still
+# demanded a key file, so it was not an unauthenticated hole -- but the render
+# was wrong and the operator's intent was not what happened).
+eval_case "empty bindAddress -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = ""; }' \
+  "not a well-formed host"
+eval_case "bindAddress with a port -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "[::1]:8790"; }' \
+  "not a well-formed host"
+eval_case "bindAddress with a path separator -> error" err "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "127.0.0.1/8790"; }' \
+  "not a well-formed host"
+# A full IPv6 literal with several colons is well formed and must stay
+# accepted; the port-suffix rejection keys on exactly one colon, so this is the
+# case that proves the colon count is not simply "any colon is bad".
+eval_case "full IPv6 literal bind -> ok" ok "[]" \
+  '{ enable = true; modelsBaseDir = "/var/lib/crucible-models"; modelProfile = "flash-next";
+     bindAddress = "2001:db8::1"; apiKeyFile = /run/crucible-api-key; }' \
+  "should-not-match"
 
 # --- rootless user without a uid ---------------------------------------------
 # The missing-user case must reach the module's documented diagnostic, not a

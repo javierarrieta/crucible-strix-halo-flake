@@ -97,6 +97,34 @@ let
     else if lib.hasInfix ":" bindAddressNormalized then "[${bindAddressNormalized}]"
     else bindAddressNormalized;
 
+  # bindAddress is a HOST, never a host:port -- the port comes from cfg.port.
+  # An unvalidated value hands podman a malformed -p spec instead of failing:
+  # "" renders "-p :8790:8790" and publishes on EVERY interface, and
+  # "[::1]:8790" renders "-p [[::1]:8790]:8790:8790". Accept an IPv4
+  # literal, a hostname, or an IPv6 literal (bare or bracketed), and refuse
+  # anything else at eval time. This does not weaken the loopback assertion
+  # below -- it only rejects shapes that were never valid to begin with.
+  bindAddressColonCount =
+    (builtins.stringLength bindAddressNormalized)
+    - (builtins.stringLength (lib.replaceStrings [ ":" ] [ "" ] bindAddressNormalized));
+  bindAddressIsWellFormed =
+    let
+      b = bindAddressNormalized;
+      # Excludes '[', ']', '/', whitespace and every other character that
+      # would corrupt the -p spec.
+      noBadChars = builtins.match "[A-Za-z0-9.:_-]*" b != null;
+      isIPv4OrHostname = builtins.match "[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?" b != null;
+      isIPv6Literal = builtins.match "[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*" b != null;
+    in
+    b != ""
+    && noBadChars
+    && (
+      if bindAddressColonCount == 0 then isIPv4OrHostname
+      # Exactly one colon is a host:port pair, which this option is not.
+      else if bindAddressColonCount == 1 then false
+      else isIPv6Literal
+    );
+
   # Rootless podman needs the setuid newuidmap/newgidmap: same reasoning as
   # halogen (virtualisation.podman.package bakes /run/wrappers into the
   # helper lookup).
@@ -534,6 +562,20 @@ let
       "$hf" download "$repo" --revision "$revision" --local-dir "$targetDir" "''${excludeFlags[@]}"
       echo "$expectedMarker" > "$markerFile"
     fi
+
+    # A crash between the `ln -s` and the `mv -T` below leaves a stray
+    # `current.new.<pid>` symlink behind, and nothing else ever removes it --
+    # the prune globs only versionsDir/*. Sweep stale staging links before
+    # creating this run's, so the litter is bounded and self-healing rather
+    # than accumulating one symlink per crashed run. Only SYMLINKS matching
+    # the pattern are removed: a real directory, and the live `current` link
+    # itself, are never touched. An unmatched glob stays literal and fails the
+    # -L test, so the loop is a no-op on a clean tree. The unit is a oneshot,
+    # so systemd does not run two of these concurrently.
+    for _stale in "$currentLink".new.*; do
+      [ -L "$_stale" ] || continue
+      rm -f -- "$_stale"
+    done
 
     # Atomic swap. `ln -sf` onto an existing symlink-to-a-directory follows the
     # link and creates the new one INSIDE it; rename(2) over the link replaces
@@ -1373,6 +1415,10 @@ in
           }
         ]
         ++ [
+          {
+            assertion = !cfg.enable || bindAddressIsWellFormed;
+            message = "services.crucible.bindAddress ${lib.generators.toPretty {} cfg.bindAddress} is not a well-formed host. Give a host only (127.0.0.1, localhost, 0.0.0.0, ::1, [::1], 2001:db8::1) -- never a host:port pair, because the port comes from services.crucible.port, and never an empty string, which podman reads as 'publish on every interface'.";
+          }
           {
             assertion = !cfg.enable || isLoopbackBind || cfg.apiKeyFile != null;
             message = "services.crucible: bindAddress ${lib.generators.toPretty {} cfg.bindAddress} is not loopback (127.0.0.1, ::1, [::1], localhost); set services.crucible.apiKeyFile to a SOPS-provisioned key file, or bind loopback.";
