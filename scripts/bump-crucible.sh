@@ -23,7 +23,9 @@
 #   2  nothing stale, but at least one pin could not be verified — including
 #      a bare (mutable) image tag or a resolvable branch/tag profile revision:
 #      each resolves, but neither can be verified current
-#   3  usage or tooling error
+#   3  usage or tooling error: a utility this script needs is missing, the
+#      catalog is malformed, or nixos/module.nix does not hold exactly one image
+#      default line. A file this tool cannot read is never classified.
 # An unreachable upstream is never reported as STALE: only a definitive answer
 # from the registry marks a pin bad. --check writes nothing.
 #
@@ -70,8 +72,14 @@ work_dir() {
 }
 
 need_tools() {
+  # Every external utility this script uses, including the ones used before any
+  # of them can be checked by errexit: dirname resolves REPO at source time,
+  # cat prints the usage, tr/head/wc are the digest and default-line pipelines,
+  # and mv/rm do the atomic rewrites. A missing one is a tooling error (exit
+  # 3) -- never a false "every pin verified", and never an unverified pin that
+  # would blame the network for a broken host.
   local tool
-  for tool in curl jq git sed grep awk mktemp timeout; do
+  for tool in dirname mktemp cat sed grep awk tr head wc jq curl git timeout mv rm; do
     command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
   done
 }
@@ -83,6 +91,22 @@ is_sha() {
     *[!0-9a-f]*) return 1 ;;
   esac
   [ "${#1}" -eq 40 ]
+}
+
+# is_image_digest <digest>: the shape nixos/module.nix reads as a digest pin --
+# "sha256:" plus 64 hex digits. Case is deliberately not part of the contract:
+# the module accepts uppercase hex and lowercases it before comparing, so an
+# uppercase pin is a real pin, not a malformed one. (The registry-side check in
+# ghcr_digest stays lowercase-strict: GHCR serves canonical lowercase digests.)
+is_image_digest() {
+  printf '%s' "$1" | grep -qE '^sha256:[0-9a-fA-F]{64}$'
+}
+
+# to_lower <string>: the same text with A-Z mapped to a-z. Used to compare
+# digests case-insensitively; tr rather than ${x,,} keeps this working on the
+# bash 3.2 that /bin/bash still is on older macOS.
+to_lower() {
+  printf '%s' "$1" | tr 'A-Z' 'a-z'
 }
 
 # --- resolvers ---------------------------------------------------------------
@@ -117,7 +141,7 @@ GHCR_ERR=""
 GHCR_KIND="transport"
 
 ghcr_digest() {
-  local repo_path="${1%%:*}" tag="${1#*:}" token rc=0 digest
+  local repo_path="${1%%:*}" tag="${1#*:}" token rc=0 digest header header_rc=0
   GHCR_DIGEST=""
   GHCR_ERR=""
   GHCR_KIND="transport"
@@ -152,8 +176,22 @@ ghcr_digest() {
     return 0
   fi
 
-  digest="$(grep -i '^docker-content-digest:' "$WORK/manifest.headers" \
-    | tr -d '\r' | awk '{print $2}' | head -1 || true)"
+  # Read the header line before parsing it. The old pipeline's status was
+  # head's, so a tr/head/awk that failed looked exactly like a header that was
+  # never sent and was reported as an unverified pin -- a network verdict for
+  # what is a tooling fault. grep distinguishes the two: no such header (rc 1)
+  # is the registry not answering, a failed read or parse is exit 3.
+  header="$(grep -i '^docker-content-digest:' "$WORK/manifest.headers")" || header_rc=$?
+  case "$header_rc" in
+    0) ;;
+    1) header="" ;;
+    *) die "could not read the manifest digest header for $repo_path:$tag" ;;
+  esac
+  digest=""
+  if [ -n "$header" ]; then
+    digest="$(printf '%s\n' "$header" | tr -d '\r' | awk '{print $2}' | head -1)" \
+      || die "could not parse the manifest digest header for $repo_path:$tag"
+  fi
   if ! printf '%s' "$digest" | grep -qE '^sha256:[0-9a-f]{64}$'; then
     GHCR_ERR="no usable digest header for $repo_path:$tag"
     return 0
@@ -233,7 +271,19 @@ image_default() {
   if [ -z "$matches" ]; then
     die "no image default line found in nixos/module.nix"
   fi
-  count="$(printf '%s\n' "$matches" | wc -l)"
+  # The count is what decides "exactly one pin", so a wc that fails or answers
+  # with something that is not a number has to stop the run. An empty $count
+  # makes the comparison below a bash error, and an error inside an `if`
+  # condition is not fatal under errexit -- the function would fall through and
+  # report a pin that was never counted.
+  count="$(printf '%s\n' "$matches" | wc -l)" \
+    || die "could not count the image default lines in nixos/module.nix"
+  count="${count//[[:space:]]/}"
+  case "$count" in
+    ''|*[!0-9]*)
+      die "could not count the image default lines in nixos/module.nix (wc answered '$count')"
+      ;;
+  esac
   if [ "$count" -ne 1 ]; then
     die "expected exactly one image default line in nixos/module.nix, found $count"
   fi
@@ -283,6 +333,16 @@ check_image() {
       ref="${pinned%%@*}"
       digest="${pinned#*@}"
       echo "checking image pin: $ref"
+      # A pin whose digest is not sha256:<64 hex> is not a digest pin as far as
+      # the module is concerned -- module.nix matches that shape and treats
+      # anything else as a bare tag -- so there is no digest for the registry to
+      # disagree with. Report UNVERIFIED (exit 2) rather than a STALE verdict
+      # against a digest the module never used.
+      if ! is_image_digest "$digest"; then
+        echo "  UNVERIFIED: $pinned -- not a sha256:<64 hex> digest, so the module does not read it as pinned" >&2
+        CHECK_UNVERIFIED=1
+        return 0
+      fi
       ghcr_digest "$ref"
       if [ -z "$GHCR_DIGEST" ]; then
         if [ "$GHCR_KIND" = "definitive" ]; then
@@ -294,7 +354,9 @@ check_image() {
         fi
         return 0
       fi
-      if [ "$GHCR_DIGEST" = "$digest" ]; then
+      # Compared case-insensitively: the module normalises uppercase hex, so an
+      # uppercase-equivalent pin names the very digest the registry serves.
+      if [ "$(to_lower "$GHCR_DIGEST")" = "$(to_lower "$digest")" ]; then
         echo "  ok: digest matches ($GHCR_DIGEST)"
       else
         echo "  STALE: module says $digest, registry says $GHCR_DIGEST" >&2
@@ -326,36 +388,103 @@ check_image() {
   return 0
 }
 
+# catalog_problems: one line per way the catalog violates the shape the rest of
+# this script assumes. Empty output means the catalog is well formed.
+#
+# The contract is nixos/module.nix's profiles submodule plus the listing this
+# script flattens: a profile name is one safe path component, repo is
+# owner/repo, revision is a commit sha or a simple tag, exclude and serveArgs
+# are lists of strings, environment is an object of strings. No string -- key
+# or value -- may hold a control character: CR or LF would end a listing row
+# early, U+001F is the field delimiter itself, and any other C0 character or
+# DEL lands verbatim in a path or a container argument.
+#
+# This runs BEFORE the flattening. A row the read loop cannot bind is
+# classified from misaligned fields, so a catalog that cannot be read has to
+# fail closed as a tooling error instead of producing a verdict about a pin.
+CATALOG_PROBLEM_JQ='
+  def safe_str: if type != "string" then false else (explode | all(. >= 32 and . != 127)) end;
+  def name_ok: safe_str and (test("^[A-Za-z0-9][A-Za-z0-9._-]*$"));
+  def repo_ok: safe_str and (test("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"));
+  def rev_ok: safe_str and (test("^[A-Za-z0-9][A-Za-z0-9._-]*$"));
+  def str_array_ok: if type != "array" then false else all(.[]; safe_str) end;
+  def env_ok:
+    if type != "object" then false
+    else (all(keys_unsorted[]; safe_str) and all(.[]; safe_str)) end;
+  if type != "object" then
+    ["the catalog is not a JSON object"]
+  else
+    [ to_entries[]
+      | . as $e
+      | ($e.value | type) as $vtype
+      | (if ($e.key | name_ok) then empty
+         else "profile name \($e.key | @json) is not one safe path component" end),
+        (if $vtype == "object" then empty
+         else "profile \($e.key | @json) is not a JSON object" end),
+        (if $vtype != "object" then empty else
+          (if ($e.value | has("repo")) | not then "profile \($e.key | @json): repo is missing"
+           elif ($e.value.repo | repo_ok) then empty
+           else "profile \($e.key | @json): repo must be owner/repo" end),
+          (if ($e.value | has("revision")) | not then "profile \($e.key | @json): revision is missing"
+           elif ($e.value.revision | rev_ok) then empty
+           else "profile \($e.key | @json): revision must be a commit sha or a simple tag" end),
+          (if ($e.value | has("label")) | not then empty
+           elif ($e.value.label | safe_str) then empty
+           else "profile \($e.key | @json): label must be a string" end),
+          (if ($e.value | has("exclude")) | not then empty
+           elif ($e.value.exclude | str_array_ok) then empty
+           else "profile \($e.key | @json): exclude must be a list of strings" end),
+          (if ($e.value | has("environment")) | not then empty
+           elif ($e.value.environment | env_ok) then empty
+           else "profile \($e.key | @json): environment must be an object of strings" end),
+          (if ($e.value | has("serveArgs")) | not then empty
+           elif ($e.value.serveArgs | str_array_ok) then empty
+           else "profile \($e.key | @json): serveArgs must be a list of strings" end)
+        end)
+    ] | .[]
+  end
+'
+
+catalog_problems() {
+  jq -r "$CATALOG_PROBLEM_JQ" "$PROFILES"
+}
+
 check_profiles() {
-  local name repo rev live listing
+  local name repo rev live listing problem problems
   if [ ! -f "$PROFILES" ]; then
     die "missing $PROFILES"
   fi
-  jq -e 'type == "object"' "$PROFILES" > /dev/null \
-    || die "$PROFILES is not a JSON object"
+  # One validator owns the shape of the file, including "is this an object at
+  # all": a second, narrower check here would answer that case with a message
+  # of its own and hide the problems the validator found in the rest of it.
+  problems="$(catalog_problems)" || die "could not validate the catalog in $PROFILES"
+  if [ -n "$problems" ]; then
+    while IFS= read -r problem; do
+      [ -n "$problem" ] || continue
+      printf 'bump-crucible: %s: %s\n' "$PROFILES" "$problem" >&2
+    done <<< "$problems"
+    die "$PROFILES is malformed; nothing was classified"
+  fi
 
   # Materialise the listing BEFORE the loop: a process substitution would
-  # swallow jq's exit status, so a catalog jq cannot fully read (a non-object
-  # entry, a field of the wrong type) would iterate zero rows and --check
-  # would report "every pin verified". Any jq failure is a tooling error.
+  # swallow jq's exit status, so a catalog jq cannot fully read would iterate
+  # zero rows and --check would report "every pin verified". Validation above
+  # has already refused such a catalog, so any jq failure now is a tooling
+  # error rather than a shape to classify.
   #
   # The delimiter is \u001f (unit separator), NOT a tab. IFS treats a tab as
   # whitespace, and bash collapses a run of IFS whitespace into a single
-  # separator, so an entry missing `repo` renders as `name<TAB><TAB>sha` and
-  # the loop binds the SHA into `repo` with an empty revision. That happened to
-  # land on the safe UNVERIFIED branch by accident (the empty revision tripped
-  # the guard below), but the alignment was luck and the reported fields were
-  # wrong. A non-whitespace delimiter preserves empty fields exactly.
-  listing="$(jq -r 'to_entries[] | [.key, (.value.repo // ""), (.value.revision // "")] | join("\u001f")' "$PROFILES")" \
+  # separator, so a field-boundary character inside a value would shift every
+  # field after it. Validation above rejects every control character, so the
+  # delimiter cannot appear inside a field here.
+  listing="$(jq -r 'to_entries[] | [.key, .value.repo, .value.revision] | join("\u001f")' "$PROFILES")" \
     || die "could not read the catalog entries from $PROFILES"
 
   while IFS=$'\x1f' read -r name repo rev; do
+    # A catalog with no entries makes `<<<` yield one empty line; there is no
+    # row to bind, and an empty name is not a profile the validator would have
+    # accepted.
     [ -n "$name" ] || continue
-    if [ -z "$repo" ] || [ -z "$rev" ]; then
-      echo "  UNVERIFIED: $name has no repo or revision field" >&2
-      CHECK_UNVERIFIED=1
-      continue
-    fi
     if is_sha "$rev"; then
       # A sha pin is checked for existence, not for drift: the revision
       # endpoint answers with the commit it resolved, and 404 means that
@@ -379,6 +508,13 @@ check_profiles() {
               # non-JSON body above: UNVERIFIED (exit 2), never UNRESOLVABLE
               # (exit 1). Only a DEFINITE different sha means the pin is gone.
               echo "  UNVERIFIED: $name@$rev -- revision endpoint returned no sha (http 200)" >&2
+              CHECK_UNVERIFIED=1
+            elif ! is_sha "$live"; then
+              # A .sha that is not a full lowercase commit sha -- a number, an
+              # object, a ref name, uppercase hex, a truncated value -- is not
+              # an answer about this pin either: UNVERIFIED (exit 2). Only a
+              # DIFFERENT full sha proves the pinned revision is gone.
+              echo "  UNVERIFIED: $name@$rev -- revision endpoint returned an unusable sha (${live:0:40})" >&2
               CHECK_UNVERIFIED=1
             elif [ "$live" = "$rev" ]; then
               echo "  ok(sha): $name@$rev still resolves"
@@ -437,7 +573,7 @@ check_all() {
 }
 
 image_mode() {
-  local ref="$1" name tag full now
+  local ref="$1" name tag full now tmp
   # Whitelist before anything reaches the sed rewrite below: the reference is
   # substituted into a sed program, so only characters that are inert there.
   if [[ ! "$ref" =~ ^[A-Za-z0-9._/:_-]+$ ]]; then
@@ -453,17 +589,34 @@ image_mode() {
     die "refusing to pin '$ref': this flake only ships ${IMAGE_REPO}"
   fi
 
+  # The exactly-one guard runs BEFORE the rewrite, not after it. `sed` edits
+  # every match, so with two default lines the rewrite would land on both and
+  # the count check would fire on an already-mangled module.nix: exit 3 with
+  # the file it was asked to protect corrupted. Guarding first also means a
+  # module this tool cannot repair is reported without a registry round trip.
+  image_default > /dev/null
+
   ghcr_digest "${IMAGE_REPO}:${tag}"
   if [ -z "$GHCR_DIGEST" ]; then
     die "could not resolve ${IMAGE_REPO}:${tag} -- $GHCR_ERR"
   fi
   full="${IMAGE_REPO}:${tag}@${GHCR_DIGEST}"
 
-  # Rewrite the image option default in place. Nothing else on the line moves.
-  # $full is built from the whitelisted ref and the validated digest, so it
-  # contains no sed replacement metacharacters (| & \\); repo_re escapes the
+  # Rewrite through a temp file in the same directory and rename it over the
+  # module, so an interrupted or failed rewrite leaves the shipped module.nix
+  # exactly as it was instead of a half-edited one. Nothing else on the line
+  # moves. $full is built from the whitelisted ref and the validated digest, so
+  # it contains no sed replacement metacharacters (| & \\); repo_re escapes the
   # only metacharacter (.) in the fixed IMAGE_REPO literal.
-  sed -i -E "s|^([[:space:]]*default = )\"$(image_repo_re):[^\"]*\";|\1\"${full}\";|" "$MODULE"
+  tmp="${MODULE}.tmp.$$"
+  if ! sed -E "s|^([[:space:]]*default = )\"$(image_repo_re):[^\"]*\";|\1\"${full}\";|" "$MODULE" > "$tmp"; then
+    rm -f "$tmp"
+    die "could not rewrite $MODULE"
+  fi
+  if ! mv "$tmp" "$MODULE"; then
+    rm -f "$tmp"
+    die "could not install the rewritten $MODULE"
+  fi
   now="$(image_default)"
   if [ "$now" != "$full" ]; then
     die "the rewrite did not land; nixos/module.nix now says '${now}'"
@@ -488,7 +641,13 @@ set_profile() {
         [ $# -ge 2 ] && [ -n "$2" ] || die "--rev needs a value"
         rev="$2"; shift 2 ;;
       --)
-        shift; break ;;
+        # Nothing after `--` may be dropped on the floor: `-- --rev zzz` would
+        # otherwise look like it set the revision while the tool resolved the
+        # default branch and wrote a pin the operator never asked for.
+        if [ $# -gt 1 ]; then
+          die "unexpected argument after --: $2"
+        fi
+        shift ;;
       -*)
         die "unknown argument $1" ;;
       *)
@@ -499,9 +658,13 @@ set_profile() {
   if [ -z "$name" ] || [ -z "$repo" ]; then
     die "usage: --set-profile <name> --repo <owner/repo> [--rev <ref>]"
   fi
-  case "$name" in
-    *[!A-Za-z0-9._-]*) die "a profile name may only contain letters, digits and . _ - (got '$name')" ;;
-  esac
+  # The module asserts this exact shape for a profile name, because the name is
+  # interpolated into the weights paths and has to be one safe path component.
+  # A name it would reject must not reach nixos/profiles.json -- including one
+  # that arrives as the VALUE of --name, which the option parser accepts.
+  if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    die "a profile name must match [A-Za-z0-9][A-Za-z0-9._-]* (got '$name')"
+  fi
   if [[ ! "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
     die "--repo must be exactly owner/repo (got '$repo')"
   fi
