@@ -124,7 +124,7 @@ case "$url" in
     ;;
   https://ghcr.io/v2/*/tags/list*)
     if [ "$tags_status" = 200 ]; then
-      write_body "$tags_body"
+      write_body "{\"tags\":$tags_body}"
     else
       write_body '{}'
     fi
@@ -271,8 +271,8 @@ set_image_default() {
   fi
 }
 
-set_auto_catalog() { # current nemochunk revision
-  jq --arg rev "$1" '.nemochunk.revision = $rev' \
+set_auto_catalog() { # current nemochonk revision
+  jq --arg rev "$1" '.nemochonk.revision = $rev' \
     "$TREPO/nixos/profiles.json" > "$WORK/auto-profiles.json"
   mv "$WORK/auto-profiles.json" "$TREPO/nixos/profiles.json"
   cp "$TREPO/nixos/profiles.json" "$WORK/profiles.before"
@@ -705,7 +705,7 @@ echo "== missing and broken external tools =="
 # which would blame the network for a broken host. Each case narrows PATH to a
 # directory holding symlinks to every tool except the one under test, so the
 # stubbed curl/git remain the only network boundary.
-TOOL_LIST="awk cat dirname git grep head jq mktemp mv rm sed timeout tr wc curl"
+TOOL_LIST="awk cat dirname git grep head jq mktemp mv rm sed sort tail timeout tr wc curl"
 
 path_without() { # <dir> <omitted-tool>
   local dir="$1" omit="$2" tool src
@@ -957,7 +957,7 @@ fi
 echo "== --auto: scheduled pin updates =="
 # ===========================================================================
 
-# Image-only: latest v0.55.0 has a new digest; nemochunk is unchanged.
+# Image-only: latest v0.55.0 has a new digest; nemochonk is unchanged.
 reset_case
 set_image_default "$PIN_A"
 set_auto_catalog "$SHA_PROF"
@@ -973,7 +973,7 @@ replace_image_default_in "$WORK/module.expected" "${IMAGE_REPO}:v0.55.0@${DIGEST
 assert_files_equal "$WORK/module.expected" "$TREPO/nixos/module.nix" "auto image-only writes only the image pin"
 assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto image-only leaves profiles byte-identical"
 
-# Weights-only: the image is current and nemochunk moves to a new SHA.
+# Weights-only: the image is current and nemochonk moves to a new SHA.
 reset_case
 set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
 set_auto_catalog "$SHA_PROF"
@@ -983,9 +983,9 @@ run_bump --auto
 assert_rc 0 "auto weights-only exits 0"
 assert_output_has image_changed false "auto weights-only leaves image unchanged"
 assert_output_has weights_changed true "auto weights-only sets weights_changed"
-assert_json_eq "$TREPO/nixos/profiles.json" '.nemochunk.revision' "$SHA_OTHER" "auto weights-only writes the new SHA"
-assert_eq "$(jq -S 'del(.nemochunk.revision)' "$WORK/profiles.before")" \
-  "$(jq -S 'del(.nemochunk.revision)' "$TREPO/nixos/profiles.json")" \
+assert_json_eq "$TREPO/nixos/profiles.json" '.nemochonk.revision' "$SHA_OTHER" "auto weights-only writes the new SHA"
+assert_eq "$(jq -S 'del(.nemochonk.revision)' "$WORK/profiles.before")" \
+  "$(jq -S 'del(.nemochonk.revision)' "$TREPO/nixos/profiles.json")" \
   "auto weights-only preserves all other catalog data"
 
 # Combined: both artifacts move and both files are patched.
@@ -997,9 +997,9 @@ write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\"]'" \
 run_bump --auto
 assert_rc 0 "auto combined exits 0"
 assert_output_has changed true "auto combined sets changed"
-assert_json_eq "$TREPO/nixos/profiles.json" '.nemochunk.revision' "$SHA_OTHER" "auto combined writes weights"
-assert_eq "$(jq -S 'del(.nemochunk.revision)' "$WORK/profiles.before")" \
-  "$(jq -S 'del(.nemochunk.revision)' "$TREPO/nixos/profiles.json")" \
+assert_json_eq "$TREPO/nixos/profiles.json" '.nemochonk.revision' "$SHA_OTHER" "auto combined writes weights"
+assert_eq "$(jq -S 'del(.nemochonk.revision)' "$WORK/profiles.before")" \
+  "$(jq -S 'del(.nemochonk.revision)' "$TREPO/nixos/profiles.json")" \
   "auto combined preserves all other catalog data"
 
 # Unchanged: both probes succeed and neither file is rewritten.
@@ -1048,7 +1048,7 @@ run_bump --auto
 assert_rc 0 "auto weights change survives image probe failure"
 assert_output_has image_probe failed "auto weights change reports image probe failure"
 assert_output_has weights_changed true "auto weights change survives image probe failure"
-assert_json_eq "$TREPO/nixos/profiles.json" '.nemochunk.revision' "$SHA_OTHER" "auto image probe failure still writes weights"
+assert_json_eq "$TREPO/nixos/profiles.json" '.nemochonk.revision' "$SHA_OTHER" "auto image probe failure still writes weights"
 assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto image probe failure leaves module byte-identical"
 
 # No verified change plus a failed probe is a visible failure, not a no-op.
@@ -1088,7 +1088,7 @@ assert_output_has new_image "${IMAGE_REPO}:v0.9.0@${DIGEST_B}" "auto manual targ
 # Malformed input fails before any registry request.
 reset_case
 set_image_default "$PIN_A"
-printf '%s\n' '{"nemochunk":{"repo":"owner/repo"}}' > "$TREPO/nixos/profiles.json"
+printf '%s\n' '{"nemochonk":{"repo":"owner/repo"}}' > "$TREPO/nixos/profiles.json"
 cp "$TREPO/nixos/profiles.json" "$WORK/profiles.before"
 run_bump --auto
 assert_rc 3 "auto refuses malformed input before network"

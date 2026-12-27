@@ -12,6 +12,7 @@
 #   --set-profile <name> --repo <owner/repo> [--rev <ref>]
 #                                                     set a catalog entry; a ref is
 #                                                     resolved to a commit sha
+#   --auto                                           discover and rewrite the image and nemochonk pins
 #
 # --set-profile rewrites nixos/profiles.json through `jq --indent 2`, which
 # normalizes the layout of the shipped compact catalog; the first write can
@@ -79,7 +80,7 @@ need_tools() {
   # 3) -- never a false "every pin verified", and never an unverified pin that
   # would blame the network for a broken host.
   local tool
-  for tool in dirname mktemp cat sed grep awk tr head wc jq curl git timeout mv rm; do
+  for tool in dirname mktemp cat sed grep awk tr head wc jq curl git timeout mv rm sort tail; do
     command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
   done
 }
@@ -253,6 +254,75 @@ hf_head_sha() {
   return 0
 }
 
+# Write one CI output value and mirror it to stdout for local use.
+auto_out() {
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf '%s=%s\n' "$1" "$2" >>"$GITHUB_OUTPUT"
+  fi
+  printf '%s=%s\n' "$1" "$2"
+}
+
+GHCR_TAG=""
+GHCR_TAG_ERR=""
+
+# Resolve the newest plain semantic-version tag, or an exact TARGET when the
+# workflow manually supplies one. Network and response failures are reported
+# through GHCR_TAG_ERR rather than being mistaken for an empty upstream.
+ghcr_latest_tag() {
+  local repo_path="${IMAGE_REPO#ghcr.io/}" token tag_list rc=0
+  GHCR_TAG=""
+  GHCR_TAG_ERR=""
+
+  http_get "${GHCR}/token?scope=repository:${repo_path}:pull"
+  if [ "$CURL_RC" -ne 0 ] || [ "$HTTP_STATUS" != "200" ]; then
+    GHCR_TAG_ERR="token request for ${repo_path} failed (http ${HTTP_STATUS:-none}, curl rc $CURL_RC)"
+    return 0
+  fi
+  if ! token="$(jq -r '.token // empty' < "$HTTP_BODY")"; then
+    GHCR_TAG_ERR="ghcr returned an invalid token response for ${repo_path}"
+    return 0
+  fi
+  if [ -z "$token" ]; then
+    GHCR_TAG_ERR="ghcr returned no token for ${repo_path}"
+    return 0
+  fi
+
+  HTTP_STATUS="$(curl -sS -o "$WORK/tags.json" -w '%{http_code}' \
+    -H "Authorization: Bearer $token" \
+    --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+    -- "${GHCR}/v2/${repo_path}/tags/list?n=1000" 2>"$WORK/err")" || rc=$?
+  if [ "$rc" -ne 0 ] || [ "$HTTP_STATUS" != "200" ]; then
+    GHCR_TAG_ERR="tag request for ${repo_path} failed (http ${HTTP_STATUS:-none}, curl rc $rc)"
+    return 0
+  fi
+  if ! jq -e 'type == "object" and (.tags | type == "array")' \
+    "$WORK/tags.json" >/dev/null 2>&1; then
+    GHCR_TAG_ERR="ghcr returned an invalid tag list for ${repo_path}"
+    return 0
+  fi
+
+  if ! tag_list="$(jq -r '.tags[]? | select(type == "string")' "$WORK/tags.json" \
+    | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)"; then
+    GHCR_TAG_ERR="no semantic-version tags found for ${IMAGE_REPO}"
+    return 0
+  fi
+  if [ -z "$tag_list" ]; then
+    GHCR_TAG_ERR="no semantic-version tags found for ${IMAGE_REPO}"
+    return 0
+  fi
+
+  if [ -n "${TARGET:-}" ]; then
+    if ! printf '%s\n' "$tag_list" | grep -qxF -- "$TARGET"; then
+      GHCR_TAG_ERR="requested target ${TARGET} is not a published semantic-version tag for ${IMAGE_REPO}"
+      return 0
+    fi
+    GHCR_TAG="$TARGET"
+  else
+    GHCR_TAG="$(printf '%s\n' "$tag_list" | tail -n1)"
+  fi
+  return 0
+}
+
 # --- nixos/module.nix -------------------------------------------------------
 # The image option's default line. --image rewrites it with the same shape
 # plus a capture group around the `default = ` prefix.
@@ -294,6 +364,7 @@ image_default() {
 usage() {
   cat <<'USAGE'
 usage: scripts/bump-crucible.sh --check
+       scripts/bump-crucible.sh --auto
        scripts/bump-crucible.sh --image <name:tag>
        scripts/bump-crucible.sh --set-profile <name> --repo <owner/repo> [--rev <ref>]
 
@@ -304,6 +375,8 @@ usage: scripts/bump-crucible.sh --check
                       including a bare mutable image tag or a resolvable
                       branch/tag profile revision), 3 (usage or tooling
                       error).
+  --auto              discover the newest image tag and nemochonk revision,
+                      rewrite only changed pins, and emit PR metadata.
   --image <name:tag> resolve <tag>'s manifest digest and rewrite the image
                       option default in nixos/module.nix. Only the crucible
                       image repository is accepted.
@@ -572,6 +645,209 @@ check_all() {
   return "$EXIT_OK"
 }
 
+# Stage and install the two possible auto-mode rewrites. Both temporary files
+# are validated before either shipped file is replaced. Backups let the second
+# rename failure roll back the first rename instead of leaving a mixed update.
+auto_rewrite() {
+  local image_changed="$1" weights_changed="$2" new_image="$3" new_weights="$4"
+  local module_tmp="${MODULE}.tmp.$$" profiles_tmp="${PROFILES}.tmp.$$"
+  local module_backup="${MODULE}.auto-backup.$$" profiles_backup="${PROFILES}.auto-backup.$$"
+  local module_installed=0
+
+  if [ "$image_changed" = true ]; then
+    if ! sed -E "s|^([[:space:]]*default = )\"$(image_repo_re):[^\"]*\";|\1\"${new_image}\";|" \
+      "$MODULE" > "$module_tmp"; then
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "could not rewrite $MODULE"
+    fi
+    if ! (
+      MODULE="$module_tmp"
+      image_default >/dev/null &&
+        [ "$(image_default)" = "$new_image" ]
+    ); then
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "the image rewrite did not produce exactly the expected pin"
+    fi
+  fi
+
+  if [ "$weights_changed" = true ]; then
+    if ! jq --indent 2 --arg rev "$new_weights" '.nemochonk.revision = $rev' \
+      "$PROFILES" > "$profiles_tmp"; then
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "could not rewrite $PROFILES"
+    fi
+    if ! jq -e --arg rev "$new_weights" \
+      '(type == "object") and (.nemochonk.revision == $rev)' \
+      "$profiles_tmp" >/dev/null 2>&1; then
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "the catalog rewrite did not produce the expected nemochonk revision"
+    fi
+  fi
+
+  if [ "$image_changed" = true ]; then
+    if ! cat "$MODULE" > "$module_backup"; then
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "could not back up $MODULE"
+    fi
+  fi
+  if [ "$weights_changed" = true ]; then
+    if ! cat "$PROFILES" > "$profiles_backup"; then
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "could not back up $PROFILES"
+    fi
+  fi
+
+  if [ "$image_changed" = true ]; then
+    if ! mv "$module_tmp" "$MODULE"; then
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "could not install the rewritten $MODULE"
+    fi
+    module_installed=1
+  fi
+  if [ "$weights_changed" = true ]; then
+    if ! mv "$profiles_tmp" "$PROFILES"; then
+      if [ "$module_installed" -eq 1 ]; then
+        cat "$module_backup" > "$MODULE" || \
+          printf 'bump-crucible: could not restore %s after catalog rename failure\n' "$MODULE" >&2
+      fi
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "could not install the rewritten $PROFILES"
+    fi
+  fi
+  rm -f "$module_backup" "$profiles_backup"
+}
+
+# Discover and patch only the image and nemochonk pins. Each upstream probe is
+# independent: a failed probe is never treated as evidence of no change.
+auto_mode() {
+  local pinned cur_ref cur_tag cur_digest repo cur_weights problems
+  local image_probe=ok weights_probe=ok
+  local image_changed=false weights_changed=false image_reason=none
+  local changed=false branch="" pr_title="" outcome=none
+  local new_image="" new_weights=""
+
+  pinned="$(image_default)" || exit $?
+  case "$pinned" in
+    *@sha256:*) ;;
+    *) die "auto mode requires a digest-pinned image default" ;;
+  esac
+  cur_ref="${pinned%%@*}"
+  cur_tag="${cur_ref##*:}"
+  cur_digest="${pinned#*@}"
+  if [ "${cur_ref%%:*}" != "$IMAGE_REPO" ] || [ -z "$cur_tag" ] || \
+    [[ ! "$cur_tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    die "auto mode found an invalid image reference: $pinned"
+  fi
+  if ! is_image_digest "$cur_digest"; then
+    die "auto mode found an invalid image digest: $pinned"
+  fi
+
+  if [ ! -f "$PROFILES" ]; then
+    die "missing $PROFILES"
+  fi
+  problems="$(catalog_problems)" || die "could not validate the catalog in $PROFILES"
+  if [ -n "$problems" ]; then
+    printf '%s\n' "$problems" >&2
+    die "$PROFILES is malformed; nothing was written"
+  fi
+  repo="$(jq -r '.nemochonk.repo // empty' "$PROFILES")" || die "could not read nemochonk repo"
+  cur_weights="$(jq -r '.nemochonk.revision // empty' "$PROFILES")" || die "could not read nemochonk revision"
+  if [ -z "$repo" ] || [ -z "$cur_weights" ]; then
+    die "nixos/profiles.json must contain a nemochonk entry with repo and revision"
+  fi
+  if ! is_sha "$cur_weights"; then
+    die "auto mode requires nemochonk to be pinned to a full commit sha"
+  fi
+
+  ghcr_latest_tag || true
+  if [ -z "$GHCR_TAG" ]; then
+    image_probe=failed
+    if [ -n "${TARGET:-}" ]; then
+      die "$GHCR_TAG_ERR"
+    fi
+    printf 'bump-crucible: warning: image probe failed: %s\n' "$GHCR_TAG_ERR" >&2
+  else
+    ghcr_digest "${IMAGE_REPO}:${GHCR_TAG}" || true
+    if [ -z "$GHCR_DIGEST" ]; then
+      image_probe=failed
+      printf 'bump-crucible: warning: image probe failed: %s\n' "$GHCR_ERR" >&2
+    fi
+  fi
+  if [ "$image_probe" = ok ]; then
+    new_image="${IMAGE_REPO}:${GHCR_TAG}@${GHCR_DIGEST}"
+    if [ "$cur_tag" != "$GHCR_TAG" ] || \
+      [ "$(to_lower "$cur_digest")" != "$(to_lower "$GHCR_DIGEST")" ]; then
+      image_changed=true
+      if [ "$cur_tag" = "$GHCR_TAG" ]; then
+        image_reason=tag-moved
+      else
+        image_reason=bump
+      fi
+    fi
+  fi
+
+  hf_head_sha "$repo" || true
+  if ! is_sha "$HF_HEAD_SHA"; then
+    weights_probe=failed
+    HF_HEAD_SHA=""
+    printf 'bump-crucible: warning: nemochonk probe failed for %s (http %s, curl rc %s)\n' \
+      "$repo" "$HF_HEAD_STATUS" "$HF_HEAD_RC" >&2
+  else
+    new_weights="$HF_HEAD_SHA"
+    if [ "$cur_weights" != "$HF_HEAD_SHA" ]; then
+      weights_changed=true
+    fi
+  fi
+
+  changed=false
+  if [ "$image_changed" = true ] || [ "$weights_changed" = true ]; then
+    changed=true
+  fi
+
+  if [ "$changed" = true ]; then
+    if [ "$image_changed" = true ] && [ "$weights_changed" = true ]; then
+      branch="bump/crucible-${GHCR_TAG}-${GHCR_DIGEST#sha256:}-nemochonk-${HF_HEAD_SHA}"
+      pr_title="bump: crucible ${cur_tag} -> ${GHCR_TAG}, nemochonk -> ${HF_HEAD_SHA:0:7}"
+    elif [ "$image_changed" = true ]; then
+      branch="bump/crucible-${GHCR_TAG}-${GHCR_DIGEST#sha256:}"
+      pr_title="bump: crucible ${cur_tag} -> ${GHCR_TAG}"
+    else
+      branch="bump/nemochonk-${HF_HEAD_SHA}"
+      pr_title="bump: nemochonk -> ${HF_HEAD_SHA:0:7}"
+    fi
+    auto_rewrite "$image_changed" "$weights_changed" "$new_image" "$new_weights"
+    outcome=bump
+  else
+    branch=""
+    pr_title=""
+    if [ "$image_probe" = failed ] || [ "$weights_probe" = failed ]; then
+      outcome=unverified
+    else
+      outcome=none
+    fi
+  fi
+
+  auto_out changed "$changed"
+  auto_out image_changed "$image_changed"
+  auto_out weights_changed "$weights_changed"
+  auto_out image_probe "$image_probe"
+  auto_out weights_probe "$weights_probe"
+  auto_out current_image "$pinned"
+  auto_out new_image "$new_image"
+  auto_out current_weights "$cur_weights"
+  auto_out new_weights "$new_weights"
+  auto_out image_reason "$image_reason"
+  auto_out branch "$branch"
+  auto_out pr_title "$pr_title"
+  auto_out outcome "$outcome"
+
+  if [ "$changed" = false ] && \
+    { [ "$image_probe" = failed ] || [ "$weights_probe" = failed ]; }; then
+    return "$EXIT_UNVERIFIED"
+  fi
+  return "$EXIT_OK"
+}
+
 image_mode() {
   local ref="$1" name tag full now tmp
   # Whitelist before anything reaches the sed rewrite below: the reference is
@@ -747,6 +1023,10 @@ main() {
     --check)
       [ $# -eq 0 ] || die "--check takes no arguments"
       check_all || exit $?
+      ;;
+    --auto)
+      [ $# -eq 0 ] || die "--auto takes no arguments"
+      auto_mode
       ;;
     --image)
       [ $# -eq 1 ] || die "usage: --image <name:tag>"
