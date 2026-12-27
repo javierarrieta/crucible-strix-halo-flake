@@ -1,7 +1,7 @@
 # Scheduled Crucible pin bump PRs
 
 Date: 2026-12-26
-Status: Design approved; implementation plan pending
+Status: Implemented; x86_64-linux render/build and systemd verification pending
 
 ## Context and scope
 
@@ -70,21 +70,28 @@ The workflow will use the sibling workflow's operational shape:
 - a daily schedule at an off-hour UTC time and `workflow_dispatch`;
 - optional manual target-tag input for reviewing a specific published image;
 - `contents: write` and `pull-requests: write` permissions;
-- event-scoped concurrency;
-- checkout, automatic pin resolution/patching, duplicate-branch/PR detection,
-  commit, push, and PR creation only when there is a real change;
+- one concurrency group shared by scheduled and manual runs;
+- checkout, automatic pin resolution/patching, pre-push Nix/Linux validation,
+  tested duplicate-branch/PR preflight, commit, push, and PR creation only when
+  there is a real change;
 - a run-summary report of current/new pins and any verification warnings.
 
-The existing `.github/workflows/ci.yml` remains the PR validation gate; no
-second verification subsystem is needed. The workflow does not trigger on
-`pull_request`, so untrusted PR events cannot commit or push.
+The existing `.github/workflows/ci.yml` remains the PR validation gate. The
+bump job also runs the same suites before pushing, so a PR created with
+`GITHUB_TOKEN` cannot leave the x86_64 Linux gate unrun; later PR edits still
+use `ci.yml`. The bump workflow does not trigger on `pull_request`, so
+untrusted PR events cannot commit or push.
 
 ### 3. PR and branch behavior
 
 The script/workflow will derive a deterministic branch from the target pins,
 so repeated runs do not accumulate duplicate branches. Before pushing, the
-workflow will check for an existing open PR for that branch and skip duplicate
-creation. A PR body will contain a before/after table for the image and
+`scripts/bump-crucible-pr.sh` checks for an existing open PR for that branch
+and skips duplicate creation. An API failure fails closed. A remote branch
+without an open PR is an error, not a green no-op, so a failed PR creation
+cannot silently block later runs. The helper owns commit, push, and PR creation
+and refuses mention-shaped bodies before any git or GitHub API call. A PR body
+will contain a before/after table for the image and
 `nemochonk`, upstream timestamps or digests when available, warnings for any
 artifact that could not be verified, and a short human review checklist. It
 will not copy upstream release notes or author names, and the workflow will
@@ -107,8 +114,13 @@ that no image, weights, or service was changed by the automation.
   without creating a branch or PR.
 - Tooling, catalog, or ambiguous-pin errors exit with the script's tooling
   error status and leave the shipped files untouched.
-- Duplicate detection happens before commit/push. No automatic merge or deploy
-  path is introduced.
+- Duplicate detection happens before commit/push. A branch-only or failed
+  duplicate/API check is nonzero and never pushes or creates a PR. No automatic
+  merge or deploy path is introduced.
+- A manual image target must resolve both its tag and manifest; a failed target
+  probe exits with the tooling error status instead of producing a partial PR.
+- Auto mode replaces the single old `nemochonk` revision value without asking
+  `jq` to reformat the catalog, and verifies that no other JSON value changed.
 
 ## Tests and documentation
 
@@ -119,7 +131,9 @@ covering:
 - unchanged pins and a moved image tag/digest;
 - selective probe failures and the no-verified-change failure case;
 - preservation of unrelated catalog entries and fields;
-- deterministic outputs and refusal of malformed/ambiguous inputs.
+- deterministic outputs and refusal of malformed/ambiguous inputs;
+- formatting-preserving weights updates and behavioral PR-helper cases for an
+  open PR, a branch-only state, a clean creation, API failure, and mentions.
 
 Run the existing bump-script suite plus the repository's Nix/CI tests after
 implementation. Update README sections on bumping and follow-ups to document

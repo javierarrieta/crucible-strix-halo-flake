@@ -15,8 +15,8 @@
 #   --auto                                           discover and rewrite the image and nemochonk pins
 #
 # --set-profile rewrites nixos/profiles.json through `jq --indent 2`, which
-# normalizes the layout of the shipped compact catalog; the first write can
-# therefore show formatting-only churn in the diff alongside the change.
+# normalizes JSON layout, including inline arrays and objects; the first write
+# can therefore show formatting-only churn in the diff alongside the change.
 #
 # --check exit codes:
 #   0  every pin was verified current
@@ -386,8 +386,8 @@ usage: scripts/bump-crucible.sh --check
                       an explicit branch, tag, or full sha is resolved as
                       such to a commit sha before it is written. An
                       unresolvable revision is refused rather than guessed.
-                      Rewrites through jq --indent 2, which normalizes the
-                      JSON layout; expect formatting-only churn on first use.
+                      Rewrites through jq --indent 2, which normalizes JSON
+                      layout, including inline arrays/objects; expect formatting-only churn on first use.
 USAGE
 }
 
@@ -649,7 +649,7 @@ check_all() {
 # are validated before either shipped file is replaced. Backups let the second
 # rename failure roll back the first rename instead of leaving a mixed update.
 auto_rewrite() {
-  local image_changed="$1" weights_changed="$2" new_image="$3" new_weights="$4"
+  local image_changed="$1" weights_changed="$2" new_image="$3" new_weights="$4" old_weights="$5"
   local module_tmp="${MODULE}.tmp.$$" profiles_tmp="${PROFILES}.tmp.$$"
   local module_backup="${MODULE}.auto-backup.$$" profiles_backup="${PROFILES}.auto-backup.$$"
   local module_installed=0
@@ -671,8 +671,15 @@ auto_rewrite() {
   fi
 
   if [ "$weights_changed" = true ]; then
-    if ! jq --indent 2 --arg rev "$new_weights" '.nemochonk.revision = $rev' \
-      "$PROFILES" > "$profiles_tmp"; then
+    # Replace the single existing revision value without asking jq to
+    # reformat the whole catalog. If the old value is ambiguous, fail closed.
+    local revision_count
+    revision_count="$(grep -oF "$old_weights" "$PROFILES" | wc -l || true)"
+    if [ "$revision_count" -ne 1 ]; then
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "expected exactly one old nemochonk revision in $PROFILES (found $revision_count)"
+    fi
+    if ! sed "s/$old_weights/$new_weights/g" "$PROFILES" > "$profiles_tmp"; then
       rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
       die "could not rewrite $PROFILES"
     fi
@@ -681,6 +688,14 @@ auto_rewrite() {
       "$profiles_tmp" >/dev/null 2>&1; then
       rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
       die "the catalog rewrite did not produce the expected nemochonk revision"
+    fi
+    # Prove that no other JSON value changed, even if the old sha occurred in
+    # an unexpected field. The raw file otherwise remains byte-for-byte intact.
+    if ! jq -e -S --arg old "$old_weights" \
+      '. as $updated | input as $original | ($updated.nemochonk.revision = $old) == $original' \
+      "$profiles_tmp" "$PROFILES" >/dev/null 2>&1; then
+      rm -f "$module_tmp" "$profiles_tmp" "$module_backup" "$profiles_backup"
+      die "the catalog rewrite changed more than the nemochonk revision"
     fi
   fi
 
@@ -769,6 +784,9 @@ auto_mode() {
   else
     ghcr_digest "${IMAGE_REPO}:${GHCR_TAG}" || true
     if [ -z "$GHCR_DIGEST" ]; then
+      if [ -n "${TARGET:-}" ]; then
+        die "manual TARGET '$TARGET' could not be verified: $GHCR_ERR"
+      fi
       image_probe=failed
       printf 'bump-crucible: warning: image probe failed: %s\n' "$GHCR_ERR" >&2
     fi
@@ -815,7 +833,7 @@ auto_mode() {
       branch="bump/nemochonk-${HF_HEAD_SHA}"
       pr_title="bump: nemochonk -> ${HF_HEAD_SHA:0:7}"
     fi
-    auto_rewrite "$image_changed" "$weights_changed" "$new_image" "$new_weights"
+    auto_rewrite "$image_changed" "$weights_changed" "$new_image" "$new_weights" "$cur_weights"
     outcome=bump
   else
     branch=""

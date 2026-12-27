@@ -18,7 +18,7 @@
 - Image pins are `ghcr.io/jaedync/crucible-strix-halo:<tag>@sha256:<64 lowercase hex>`; weight pins are 40 lowercase hexadecimal commit SHAs.
 - Preserve the existing bounded network settings: `CONNECT_TIMEOUT=10`, `MAX_TIME=45`, and `LS_REMOTE_TIMEOUT=30`.
 - Use the existing exit meanings: `0` for a successful no-change or reviewable-change run, `2` when no verified change exists but a required probe failed, and `3` for usage, tooling, catalog, or ambiguous-pin errors.
-- The workflow has no `pull_request` trigger; `.github/workflows/ci.yml` remains the PR validation gate.
+- The workflow has no `pull_request` trigger; `.github/workflows/ci.yml` remains the PR validation gate, and the bump job runs the same validation before pushing.
 
 ## Review Focus
 
@@ -666,3 +666,17 @@ git diff --stat origin/main HEAD
 ```
 
 Expected: no whitespace errors, only the approved spec/plan, script, tests, workflow, and README changes are present. Do not push or open a PR without explicit operator confirmation.
+
+## Review follow-up (2026-12-26)
+
+A fresh read-only review of `2221791..5b856d3` found no Critical issues and
+three Important issues. The fix pass extracted PR preflight/creation into
+`scripts/bump-crucible-pr.sh`, made open-PR, branch-only, clean, API-error, and
+mention cases behavioral tests, and made branch-only/API failures nonzero.
+The bump job now runs the existing Nix and shell suites plus
+`scripts/verify-units.sh` before pushing, so bot-created PRs do not rely on
+approval-required `pull_request` automation. Auto mode also preserves catalog
+formatting and fails loudly for a manual target whose manifest cannot be
+fetched. The remaining minor items and every reviewer-declined question are
+recorded with rulings in the execution ledger. Linux render/build and systemd
+verification remain required on an x86_64-linux runner.

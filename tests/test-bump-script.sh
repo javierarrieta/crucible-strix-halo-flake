@@ -17,7 +17,11 @@
 #     rather than the default-branch API, uses the default-branch API only
 #     when --rev is omitted, and refuses an empty --rev without writing;
 #   - --image rewrites only the image default line in nixos/module.nix,
-#     validates the digest from the manifest header, and refuses other repos.
+#     validates the digest from the manifest header, and refuses other repos;
+#   - --auto covers independent probes, moved digests, malformed catalogs,
+#     semantic tag selection, formatting preservation, and failed TARGETs;
+#   - the PR helper behaviorally covers open PRs, branch-only state, clean
+#     creation, API failures, and mention-shaped body rejection.
 #
 # Tests must fail if those bugs are reintroduced. Output is readable; the
 # suite exits non-zero if any check fails.
@@ -1020,23 +1024,33 @@ assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto un
 reset_case
 set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_A}"
 set_auto_catalog "$SHA_PROF"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
 write_curl_config "tags_body='[\"v0.55.0\"]'" "manifest_digest=$DIGEST_B" \
   "models_status=200" "models_sha=$SHA_PROF"
 run_bump --auto
 assert_rc 0 "auto moved digest exits 0"
 assert_output_has image_changed true "auto moved digest sets image_changed"
 assert_output_has image_reason tag-moved "auto moved digest reports tag-moved"
+cp "$WORK/module.before" "$WORK/module.expected"
+replace_image_default_in "$WORK/module.expected" "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+assert_files_equal "$WORK/module.expected" "$TREPO/nixos/module.nix" "auto moved digest writes the new digest"
 
 # Partial probe failure: a verified image change still produces a PR payload.
 reset_case
 set_image_default "$PIN_A"
 set_auto_catalog "$SHA_PROF"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
 write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\"]'" \
   "manifest_digest=$DIGEST_B" "models_status=500"
 run_bump --auto
 assert_rc 0 "auto image change survives weights probe failure"
 assert_output_has weights_probe failed "auto image change reports weights probe failure"
 assert_output_has weights_changed false "auto image change does not invent a weights change"
+cp "$WORK/module.before" "$WORK/module.expected"
+replace_image_default_in "$WORK/module.expected" "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+assert_files_equal "$WORK/module.expected" "$TREPO/nixos/module.nix" "auto image change survives weights probe failure writes image"
+assert_output_has branch "bump/crucible-v0.55.0-${DIGEST_B#sha256:}" "auto image change emits a branch"
+assert_output_has pr_title "bump: crucible v0.51.4 -> v0.55.0" "auto image change emits a PR title"
 
 # Image probe failure does not block a verified weights-only change.
 reset_case
@@ -1085,6 +1099,68 @@ unset TARGET
 assert_rc 0 "auto manual target exits 0"
 assert_output_has new_image "${IMAGE_REPO}:v0.9.0@${DIGEST_B}" "auto manual target selects the requested tag"
 
+# Auto weights updates preserve the catalog's existing formatting.
+reset_case
+set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+set_auto_catalog "$SHA_PROF"
+jq -c . "$TREPO/nixos/profiles.json" > "$WORK/compact-profiles.json"
+mv "$WORK/compact-profiles.json" "$TREPO/nixos/profiles.json"
+cp "$TREPO/nixos/profiles.json" "$WORK/profiles.before"
+write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\"]'" \
+  "manifest_digest=$DIGEST_B" "models_status=200" "models_sha=$SHA_OTHER"
+run_bump --auto
+assert_rc 0 "auto formatting-preservation case completes"
+sed "s/$SHA_PROF/$SHA_OTHER/g" "$WORK/profiles.before" > "$WORK/profiles.expected"
+assert_files_equal "$WORK/profiles.expected" "$TREPO/nixos/profiles.json" "auto weights update changes only the revision bytes"
+
+# A missing nemochonk entry is a tooling error before any network request.
+reset_case
+set_image_default "$PIN_A"
+jq 'del(.nemochonk)' "$TREPO/nixos/profiles.json" > "$WORK/no-nemochonk.json"
+mv "$WORK/no-nemochonk.json" "$TREPO/nixos/profiles.json"
+cp "$TREPO/nixos/profiles.json" "$WORK/profiles.before"
+run_bump --auto
+assert_rc 3 "auto refuses a catalog without nemochonk"
+assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto missing nemochonk leaves catalog untouched"
+assert_log_empty "$CURL_LOG" "auto missing nemochonk makes no registry requests"
+
+# An invalid tag response is unverified, not a reason to rewrite weights.
+reset_case
+set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+set_auto_catalog "$SHA_OTHER"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
+write_curl_config "tags_body='not-json'" "manifest_digest=$DIGEST_B" \
+  "models_status=200" "models_sha=$SHA_OTHER"
+run_bump --auto
+assert_rc 2 "auto invalid tag response exits 2 without a verified change"
+assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto invalid tag response leaves module untouched"
+assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto invalid tag response leaves profiles untouched"
+
+# An unknown manual target is refused before any pin is written.
+reset_case
+set_image_default "$PIN_A"
+set_auto_catalog "$SHA_PROF"
+write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\"]'" \
+  "manifest_digest=$DIGEST_B" "models_status=200" "models_sha=$SHA_PROF"
+export TARGET=v9.9.9
+run_bump --auto
+unset TARGET
+assert_rc 3 "auto unknown manual target exits 3"
+
+# A manual target whose manifest cannot be fetched must also fail loudly.
+reset_case
+set_image_default "$PIN_A"
+set_auto_catalog "$SHA_PROF"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
+write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\"]'" \
+  "manifest_status=500" "models_status=200" "models_sha=$SHA_OTHER"
+export TARGET=v0.55.0
+run_bump --auto
+unset TARGET
+assert_rc 3 "auto manual target manifest failure exits 3"
+assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto manual target manifest failure leaves module untouched"
+assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto manual target manifest failure leaves profiles untouched"
+
 # Malformed input fails before any registry request.
 reset_case
 set_image_default "$PIN_A"
@@ -1107,27 +1183,106 @@ assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto duplica
 assert_log_empty "$CURL_LOG" "auto duplicate defaults make no registry requests"
 
 # ===========================================================================
-echo "== workflow guards =="
+echo "== workflow and PR helper guards =="
 # ===========================================================================
+PR_STUB="$WORK/pr-stub"
+mkdir -p "$PR_STUB"
+cat > "$PR_STUB/gh" <<'STUB'
+#!/usr/bin/env bash
+set -u
+printf '%s\n' "$*" >> "$TEST_WORK/pr-gh.log"
+if [ "${1:-}" = pr ] && [ "${2:-}" = list ]; then
+  [ -f "$TEST_WORK/pr-gh-fail" ] && exit 1
+  if [ -f "$TEST_WORK/pr-open-pr" ]; then
+    printf '[{"number":1}]\n'
+  else
+    printf '[]\n'
+  fi
+  exit 0
+fi
+if [ "${1:-}" = pr ] && [ "${2:-}" = create ]; then
+  [ -f "$TEST_WORK/pr-create-fail" ] && exit 1
+  printf 'created\n'
+  exit 0
+fi
+exit 2
+STUB
+cat > "$PR_STUB/git" <<'STUB'
+#!/usr/bin/env bash
+set -u
+printf '%s\n' "$*" >> "$TEST_WORK/pr-git.log"
+if [ "${1:-}" = ls-remote ]; then
+  [ -f "$TEST_WORK/pr-git-fail" ] && exit 128
+  if [ -f "$TEST_WORK/pr-branch-exists" ]; then
+    exit 0
+  fi
+  exit 2
+fi
+exit 0
+STUB
+chmod +x "$PR_STUB/gh" "$PR_STUB/git"
+
+reset_pr() {
+  : > "$WORK/pr-gh.log"
+  : > "$WORK/pr-git.log"
+  rm -f "$WORK/pr-open-pr" "$WORK/pr-branch-exists" "$WORK/pr-gh-fail" \
+    "$WORK/pr-git-fail" "$WORK/pr-create-fail"
+  printf '## What moved\n' > "$WORK/pr-body.md"
+}
+run_pr() {
+  LAST_OUT="$(PATH="$PR_STUB:$PATH" \
+    BRANCH="bump/test" GITHUB_REPOSITORY="owner/repo" GH_TOKEN="stub" \
+    PR_TITLE="test bump" BODY_FILE="$WORK/pr-body.md" \
+    "$REPO/scripts/bump-crucible-pr.sh" create 2>&1)"
+  LAST_RC=$?
+}
+
+reset_pr
+: > "$WORK/pr-open-pr"
+run_pr
+assert_rc 0 "PR helper skips an existing open PR"
+assert_log_empty "$WORK/pr-git.log" "open PR does not run git commands"
+assert_log_lacks "$WORK/pr-gh.log" "pr create" "open PR does not create another PR"
+
+reset_pr
+: > "$WORK/pr-branch-exists"
+run_pr
+assert_rc 1 "PR helper fails loudly for a branch without a PR"
+assert_log_lacks "$WORK/pr-git.log" "push" "branch-only does not push"
+assert_log_lacks "$WORK/pr-gh.log" "pr create" "branch-only does not create a PR"
+
+reset_pr
+run_pr
+assert_rc 0 "PR helper creates a PR when no duplicate exists"
+assert_log_has "$WORK/pr-git.log" "push" "clean PR helper pushes the branch"
+assert_log_has "$WORK/pr-gh.log" "pr create" "clean PR helper creates the PR"
+
+reset_pr
+: > "$WORK/pr-gh-fail"
+run_pr
+assert_rc 4 "PR helper fails closed when gh pr list fails"
+assert_log_lacks "$WORK/pr-git.log" "push" "gh failure does not push"
+assert_log_lacks "$WORK/pr-gh.log" "pr create" "gh failure does not create a PR"
+
+reset_pr
+printf 'Thanks @alice for the report\n' > "$WORK/pr-body.md"
+run_pr
+assert_rc 4 "PR helper rejects mention-shaped handles"
+assert_log_empty "$WORK/pr-gh.log" "mention rejection makes no gh calls"
+assert_log_empty "$WORK/pr-git.log" "mention rejection makes no git calls"
+
 workflow="$REPO/.github/workflows/bump-crucible.yml"
-grep -qF 'gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open' "$workflow" \
-  && ok "workflow checks for an existing open PR" \
-  || fail "workflow checks for an existing open PR"
-grep -qF 'timeout 30 git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}"' "$workflow" \
-  && ok "workflow refuses to overwrite an existing remote branch" \
-  || fail "workflow refuses to overwrite an existing remote branch"
-grep -qF "if: steps.bump.outputs.changed == 'true'" "$workflow" \
-  && ok "workflow gates PR creation on changed=true" \
-  || fail "workflow gates PR creation on changed=true"
-grep -qF -- '--body-file "$BODY_FILE"' "$workflow" \
-  && ok "workflow uses a structured PR body" \
-  || fail "workflow uses a structured PR body"
-grep -qF '## What moved' "$workflow" \
-  && ok "workflow PR body includes the before/after table" \
-  || fail "workflow PR body includes the before/after table"
-grep -qF "if grep -Eq '(^|[^[:alnum:]_])@[A-Za-z0-9_-]+' \"\$BODY_FILE\"" "$workflow" \
-  && ok "workflow refuses mention-shaped handles" \
-  || fail "workflow refuses mention-shaped handles"
+grep -qF './scripts/bump-crucible-pr.sh create' "$workflow" \
+  && ok "workflow delegates PR creation to the tested helper" \
+  || fail "workflow delegates PR creation to the tested helper"
+grep -qF 'bash scripts/verify-units.sh' "$workflow" \
+  && ok "workflow includes the systemd verification gate" \
+  || fail "workflow includes the systemd verification gate"
+if awk '/Run bump validation suites/{v=1} /Open the bump PR/{if(v) found=1} END{exit !found}' "$workflow"; then
+  ok "workflow validates before creating the PR"
+else
+  fail "workflow validates before creating the PR"
+fi
 if grep -Eq 'CHANGELOG|commit_list|upstream commits' "$workflow"; then
   fail "workflow does not copy upstream release notes or commit prose"
 else
