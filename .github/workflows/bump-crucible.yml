@@ -21,6 +21,7 @@ concurrency:
 jobs:
   bump:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -116,10 +117,10 @@ jobs:
           NEW_WEIGHTS: ${{ steps.bump.outputs.new_weights }}
         run: |
           {
-            echo "Outcome: ${OUTCOME}"
-            echo "Changed: ${CHANGED}"
-            echo "Image probe: ${IMAGE_PROBE} (${IMAGE_REASON})"
-            echo "Weights probe: ${WEIGHTS_PROBE}"
+            echo "Outcome: ${OUTCOME:-tool-error}"
+            echo "Changed: ${CHANGED:-unknown}"
+            echo "Image probe: ${IMAGE_PROBE:-unknown} (${IMAGE_REASON:-unknown})"
+            echo "Weights probe: ${WEIGHTS_PROBE:-unknown}"
             echo "Image: ${CURRENT_IMAGE} -> ${NEW_IMAGE}"
             echo "nemochonk: ${CURRENT_WEIGHTS} -> ${NEW_WEIGHTS}"
           } >> "$GITHUB_STEP_SUMMARY"

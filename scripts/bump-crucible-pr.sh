@@ -39,6 +39,10 @@ check() {
   fi
   if printf '%s' "$pr_json" | jq -e 'length > 0' >/dev/null; then
     printf 'An open PR for %s already exists; not opening another.\n' "$BRANCH"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      printf 'PR step: skipped -- an open PR for %s already exists.\n' "$BRANCH" \
+        >> "$GITHUB_STEP_SUMMARY"
+    fi
     return 2
   fi
 

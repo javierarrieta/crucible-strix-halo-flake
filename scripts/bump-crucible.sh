@@ -52,6 +52,9 @@ ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manife
 CONNECT_TIMEOUT=10
 MAX_TIME=45
 LS_REMOTE_TIMEOUT=30
+# Hard ceiling on GHCR tag-list pages (1000 tags per page), so a registry that
+# keeps returning fresh same-origin next links cannot loop forever.
+TAG_PAGE_LIMIT=200
 
 EXIT_OK=0
 EXIT_STALE=1
@@ -265,11 +268,18 @@ auto_out() {
 GHCR_TAG=""
 GHCR_TAG_ERR=""
 
-# ghcr_next_link <headers-file>: print the URL from a Link header whose
+# ghcr_next_link <headers-file>: print the single URL from a Link header whose
 # relation is next. GHCR uses absolute URLs; relative URLs are resolved by the
-# caller. The parser handles multiple comma-separated links and CRLF headers.
+# caller. The parser handles multiple comma-separated links and CRLF headers,
+# and accepts both the quoted (rel="next") and unquoted (rel=next) token form.
+# Exit codes let the caller refuse ambiguous or malformed headers:
+#   0  one next URL printed, or no next link at all (nothing printed)
+#   1  a next link is present without a parseable <URL>
+#   3  more than one next link (ambiguous; never guess which to follow)
+# Any other non-zero status is the awk read itself failing.
 ghcr_next_link() {
   awk '
+    BEGIN { found = 0; invalid = 0 }
     {
       line = $0
       sub(/\r$/, "", line)
@@ -277,22 +287,31 @@ ghcr_next_link() {
         sub(/^[^:]*:[[:space:]]*/, "", line)
         count = split(line, parts, /,[[:space:]]*/)
         for (i = 1; i <= count; i++) {
-          if (tolower(parts[i]) ~ /rel="next"/) {
+          if (tolower(parts[i]) ~ /rel="?next"?/) {
             if (match(parts[i], /<[^>]+>/)) {
-              print substr(parts[i], RSTART + 1, RLENGTH - 2)
+              found++
+              urls[found] = substr(parts[i], RSTART + 1, RLENGTH - 2)
+            } else {
+              invalid = 1
             }
           }
         }
       }
     }
-  ' "$1" | tail -n1
+    END {
+      if (invalid) exit 1
+      if (found > 1) exit 3
+      if (found == 1) printf "%s\n", urls[1]
+      exit 0
+    }
+  ' "$1"
 }
 
 # Resolve the newest plain semantic-version tag, or an exact TARGET when the
 # workflow manually supplies one. Network and response failures are reported
 # through GHCR_TAG_ERR rather than being mistaken for an empty upstream.
 ghcr_latest_tag() {
-  local repo_path="${IMAGE_REPO#ghcr.io/}" token tag_list next_url rc=0
+  local repo_path="${IMAGE_REPO#ghcr.io/}" token tag_list next_url rc=0 link_rc=0 page_count=0
   GHCR_TAG=""
   GHCR_TAG_ERR=""
 
@@ -314,6 +333,11 @@ ghcr_latest_tag() {
   : > "$WORK/tags.all"
   : > "$WORK/tags.visited"
   while [ -n "$next_url" ]; do
+    page_count=$((page_count + 1))
+    if [ "$page_count" -gt "$TAG_PAGE_LIMIT" ]; then
+      GHCR_TAG_ERR="ghcr tag pagination for ${repo_path} exceeded ${TAG_PAGE_LIMIT} pages"
+      return 0
+    fi
     # A repeated URL would otherwise make a broken Link header loop forever.
     if grep -qxF -- "$next_url" "$WORK/tags.visited"; then
       GHCR_TAG_ERR="ghcr returned a repeated tag pagination link for ${repo_path}"
@@ -342,15 +366,24 @@ ghcr_latest_tag() {
       return 0
     fi
 
-    if ! next_url="$(ghcr_next_link "$WORK/tags.headers")"; then
-      GHCR_TAG_ERR="could not parse the tag pagination headers for ${repo_path}"
-      return 0
-    fi
-    if [ -z "$next_url" ]; then
-      if grep -qi 'rel="next"' "$WORK/tags.headers"; then
+    link_rc=0
+    next_url="$(ghcr_next_link "$WORK/tags.headers")" || link_rc=$?
+    case "$link_rc" in
+      0) ;;
+      1)
         GHCR_TAG_ERR="ghcr returned an invalid next link for ${repo_path}"
         return 0
-      fi
+        ;;
+      3)
+        GHCR_TAG_ERR="ghcr returned ambiguous tag pagination links for ${repo_path}"
+        return 0
+        ;;
+      *)
+        GHCR_TAG_ERR="could not parse the tag pagination headers for ${repo_path}"
+        return 0
+        ;;
+    esac
+    if [ -z "$next_url" ]; then
       break
     fi
     case "$next_url" in

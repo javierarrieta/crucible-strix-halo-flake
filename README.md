@@ -484,7 +484,7 @@ It needs nothing beyond `nix` and `jq`: no GPU, root, or network beyond what
 bash scripts/verify-units.sh
 ```
 
-CI (`.github/workflows/ci.yml`) runs all six suites plus the gate on every
+CI (`.github/workflows/ci.yml`) runs all seven suites plus the gate on every
 pull request and push to `main`, as shell steps rather than flake `checks`:
 the suites resolve `<nixpkgs>` and build with it in the shell, and hermetic
 sandbox builds would need nested Nix.
