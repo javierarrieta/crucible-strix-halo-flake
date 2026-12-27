@@ -69,6 +69,8 @@ manifest_status=200
 manifest_digest=""
 models_status=200
 models_sha=""
+tags_status=200
+tags_body='["v0.51.4","v0.55.0","latest"]'
 revision_status=200
 revision_sha=""
 revision_body_raw=""
@@ -119,6 +121,14 @@ case "$url" in
       write_body '{}'
     fi
     printf '%s' "$token_status"
+    ;;
+  https://ghcr.io/v2/*/tags/list*)
+    if [ "$tags_status" = 200 ]; then
+      write_body "$tags_body"
+    else
+      write_body '{}'
+    fi
+    printf '%s' "$tags_status"
     ;;
   https://ghcr.io/v2/*/manifests/*)
     if [ "$manifest_status" = 200 ]; then
@@ -261,11 +271,27 @@ set_image_default() {
   fi
 }
 
+set_auto_catalog() { # current nemochunk revision
+  jq --arg rev "$1" '.nemochunk.revision = $rev' \
+    "$TREPO/nixos/profiles.json" > "$WORK/auto-profiles.json"
+  mv "$WORK/auto-profiles.json" "$TREPO/nixos/profiles.json"
+  cp "$TREPO/nixos/profiles.json" "$WORK/profiles.before"
+}
+
 LAST_OUT=""
 LAST_RC=0
 run_bump() {
-  LAST_OUT="$("$TREPO/scripts/bump-crucible.sh" "$@" 2>&1)"
+  : > "$WORK/github-output"
+  LAST_OUT="$(GITHUB_OUTPUT="$WORK/github-output" "$TREPO/scripts/bump-crucible.sh" "$@" 2>&1)"
   LAST_RC=$?
+}
+
+assert_output_has() { # key expected desc
+  if grep -qxF "$1=$2" "$WORK/github-output"; then
+    ok "$3"
+  else
+    fail "$3 (missing $1=$2 in $WORK/github-output)"
+  fi
 }
 
 assert_rc() { # expected desc
@@ -926,6 +952,159 @@ if [ -n "$stray" ]; then
 else
   ok "a refused --image leaves no temp file behind"
 fi
+
+# ===========================================================================
+echo "== --auto: scheduled pin updates =="
+# ===========================================================================
+
+# Image-only: latest v0.55.0 has a new digest; nemochunk is unchanged.
+reset_case
+set_image_default "$PIN_A"
+set_auto_catalog "$SHA_PROF"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
+write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\",\"latest\"]'" \
+  "manifest_digest=$DIGEST_B" "models_status=200" "models_sha=$SHA_PROF"
+run_bump --auto
+assert_rc 0 "auto image-only exits 0"
+assert_output_has image_changed true "auto image-only sets image_changed"
+assert_output_has weights_changed false "auto image-only leaves weights unchanged"
+cp "$WORK/module.before" "$WORK/module.expected"
+replace_image_default_in "$WORK/module.expected" "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+assert_files_equal "$WORK/module.expected" "$TREPO/nixos/module.nix" "auto image-only writes only the image pin"
+assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto image-only leaves profiles byte-identical"
+
+# Weights-only: the image is current and nemochunk moves to a new SHA.
+reset_case
+set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+set_auto_catalog "$SHA_PROF"
+write_curl_config "tags_body='[\"v0.55.0\"]'" "manifest_digest=$DIGEST_B" \
+  "models_status=200" "models_sha=$SHA_OTHER"
+run_bump --auto
+assert_rc 0 "auto weights-only exits 0"
+assert_output_has image_changed false "auto weights-only leaves image unchanged"
+assert_output_has weights_changed true "auto weights-only sets weights_changed"
+assert_json_eq "$TREPO/nixos/profiles.json" '.nemochunk.revision' "$SHA_OTHER" "auto weights-only writes the new SHA"
+assert_eq "$(jq -S 'del(.nemochunk.revision)' "$WORK/profiles.before")" \
+  "$(jq -S 'del(.nemochunk.revision)' "$TREPO/nixos/profiles.json")" \
+  "auto weights-only preserves all other catalog data"
+
+# Combined: both artifacts move and both files are patched.
+reset_case
+set_image_default "$PIN_A"
+set_auto_catalog "$SHA_PROF"
+write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\"]'" \
+  "manifest_digest=$DIGEST_B" "models_status=200" "models_sha=$SHA_OTHER"
+run_bump --auto
+assert_rc 0 "auto combined exits 0"
+assert_output_has changed true "auto combined sets changed"
+assert_json_eq "$TREPO/nixos/profiles.json" '.nemochunk.revision' "$SHA_OTHER" "auto combined writes weights"
+assert_eq "$(jq -S 'del(.nemochunk.revision)' "$WORK/profiles.before")" \
+  "$(jq -S 'del(.nemochunk.revision)' "$TREPO/nixos/profiles.json")" \
+  "auto combined preserves all other catalog data"
+
+# Unchanged: both probes succeed and neither file is rewritten.
+reset_case
+set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+set_auto_catalog "$SHA_OTHER"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
+cp "$TREPO/nixos/profiles.json" "$WORK/profiles.before"
+write_curl_config "tags_body='[\"v0.55.0\"]'" "manifest_digest=$DIGEST_B" \
+  "models_status=200" "models_sha=$SHA_OTHER"
+run_bump --auto
+assert_rc 0 "auto unchanged exits 0"
+assert_output_has changed false "auto unchanged sets changed false"
+assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto unchanged leaves module byte-identical"
+assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto unchanged leaves profiles byte-identical"
+
+# Moved digest: the tag is the same, but the reviewed bytes changed.
+reset_case
+set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_A}"
+set_auto_catalog "$SHA_PROF"
+write_curl_config "tags_body='[\"v0.55.0\"]'" "manifest_digest=$DIGEST_B" \
+  "models_status=200" "models_sha=$SHA_PROF"
+run_bump --auto
+assert_rc 0 "auto moved digest exits 0"
+assert_output_has image_changed true "auto moved digest sets image_changed"
+assert_output_has image_reason tag-moved "auto moved digest reports tag-moved"
+
+# Partial probe failure: a verified image change still produces a PR payload.
+reset_case
+set_image_default "$PIN_A"
+set_auto_catalog "$SHA_PROF"
+write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\"]'" \
+  "manifest_digest=$DIGEST_B" "models_status=500"
+run_bump --auto
+assert_rc 0 "auto image change survives weights probe failure"
+assert_output_has weights_probe failed "auto image change reports weights probe failure"
+assert_output_has weights_changed false "auto image change does not invent a weights change"
+
+# Image probe failure does not block a verified weights-only change.
+reset_case
+set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+set_auto_catalog "$SHA_PROF"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
+write_curl_config "tags_status=500" "models_status=200" "models_sha=$SHA_OTHER"
+run_bump --auto
+assert_rc 0 "auto weights change survives image probe failure"
+assert_output_has image_probe failed "auto weights change reports image probe failure"
+assert_output_has weights_changed true "auto weights change survives image probe failure"
+assert_json_eq "$TREPO/nixos/profiles.json" '.nemochunk.revision' "$SHA_OTHER" "auto image probe failure still writes weights"
+assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto image probe failure leaves module byte-identical"
+
+# No verified change plus a failed probe is a visible failure, not a no-op.
+reset_case
+set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+set_auto_catalog "$SHA_OTHER"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
+write_curl_config "tags_body='[\"v0.55.0\"]'" "manifest_digest=$DIGEST_B" \
+  "models_status=500"
+run_bump --auto
+assert_rc 2 "auto failed probe without change exits 2"
+assert_output_has changed false "auto failed probe without change sets changed false"
+assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto failed probe leaves module byte-identical"
+assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto failed probe leaves profiles byte-identical"
+
+# Tag selection ignores latest and prereleases and orders 0.10 after 0.9.
+reset_case
+set_image_default "$PIN_A"
+set_auto_catalog "$SHA_PROF"
+write_curl_config "tags_body='[\"latest\",\"v0.9.0\",\"v0.10.0\",\"v0.10.0-rc1\"]'" \
+  "manifest_digest=$DIGEST_B" "models_status=200" "models_sha=$SHA_PROF"
+run_bump --auto
+assert_output_has new_image "${IMAGE_REPO}:v0.10.0@${DIGEST_B}" "auto selects highest semantic tag"
+
+# Manual TARGET selects an exact published tag instead of the newest.
+reset_case
+set_image_default "$PIN_A"
+set_auto_catalog "$SHA_PROF"
+write_curl_config "tags_body='[\"v0.51.4\",\"v0.9.0\",\"v0.55.0\"]'" \
+  "manifest_digest=$DIGEST_B" "models_status=200" "models_sha=$SHA_PROF"
+export TARGET=v0.9.0
+run_bump --auto
+unset TARGET
+assert_rc 0 "auto manual target exits 0"
+assert_output_has new_image "${IMAGE_REPO}:v0.9.0@${DIGEST_B}" "auto manual target selects the requested tag"
+
+# Malformed input fails before any registry request.
+reset_case
+set_image_default "$PIN_A"
+printf '%s\n' '{"nemochunk":{"repo":"owner/repo"}}' > "$TREPO/nixos/profiles.json"
+cp "$TREPO/nixos/profiles.json" "$WORK/profiles.before"
+run_bump --auto
+assert_rc 3 "auto refuses malformed input before network"
+assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto malformed input leaves catalog untouched"
+assert_log_empty "$CURL_LOG" "auto malformed input makes no registry requests"
+
+# Duplicate image defaults are refused before any registry request.
+reset_case
+set_image_default "$PIN_A"
+printf '  default = "ghcr.io/jaedync/crucible-strix-halo:v0.51.4@%s";\n' "$DIGEST_A" \
+  >> "$TREPO/nixos/module.nix"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
+run_bump --auto
+assert_rc 3 "auto refuses duplicate image defaults"
+assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto duplicate defaults leave module untouched"
+assert_log_empty "$CURL_LOG" "auto duplicate defaults make no registry requests"
 
 # ===========================================================================
 if [ "$status" -ne 0 ]; then
