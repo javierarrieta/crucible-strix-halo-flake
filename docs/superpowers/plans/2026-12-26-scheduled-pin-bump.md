@@ -677,6 +677,8 @@ The bump job now runs the existing Nix and shell suites plus
 `scripts/verify-units.sh` before pushing, so bot-created PRs do not rely on
 approval-required `pull_request` automation. Auto mode also preserves catalog
 formatting and fails loudly for a manual target whose manifest cannot be
-fetched. The remaining minor items and every reviewer-declined question are
-recorded with rulings in the execution ledger. Linux render/build and systemd
-verification remain required on an x86_64-linux runner.
+fetched. GHCR `Link` pagination is now implemented and tested, including
+manual targets on later pages and later-page failures. The remaining
+reviewer-declined questions are recorded with rulings in the execution ledger.
+Linux render/build and systemd verification remain required on an
+x86_64-linux runner.

@@ -133,7 +133,9 @@ covering:
 - preservation of unrelated catalog entries and fields;
 - deterministic outputs and refusal of malformed/ambiguous inputs;
 - formatting-preserving weights updates and behavioral PR-helper cases for an
-  open PR, a branch-only state, a clean creation, API failure, and mentions.
+  open PR, a branch-only state, a clean creation, API failure, and mentions;
+- same-origin GHCR `Link` pagination, including manual targets on later pages
+  and fail-closed later-page failures.
 
 Run the existing bump-script suite plus the repository's Nix/CI tests after
 implementation. Update README sections on bumping and follow-ups to document

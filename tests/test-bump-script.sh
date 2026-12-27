@@ -75,6 +75,9 @@ models_status=200
 models_sha=""
 tags_status=200
 tags_body='["v0.51.4","v0.55.0","latest"]'
+tags_link=""
+tags_page2_status=200
+tags_page2_body='[]'
 revision_status=200
 revision_sha=""
 revision_body_raw=""
@@ -100,6 +103,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$url" ] || { echo "stub curl: no URL" >&2; exit 2; }
 printf '%s\n' "$url" >> "$W/curl-url.log"
+[ -n "$headers" ] && : > "$headers"
 
 if [ "$transport_fail" = 1 ]; then
   exit 7
@@ -127,12 +131,25 @@ case "$url" in
     printf '%s' "$token_status"
     ;;
   https://ghcr.io/v2/*/tags/list*)
-    if [ "$tags_status" = 200 ]; then
-      write_body "{\"tags\":$tags_body}"
-    else
-      write_body '{}'
-    fi
-    printf '%s' "$tags_status"
+    case "$url" in
+      *"last="*)
+        if [ "$tags_page2_status" = 200 ]; then
+          write_body "{\"tags\":$tags_page2_body}"
+        else
+          write_body '{}'
+        fi
+        printf '%s' "$tags_page2_status"
+        ;;
+      *)
+        if [ "$tags_status" = 200 ]; then
+          write_body "{\"tags\":$tags_body}"
+          [ -n "$tags_link" ] && write_headers "Link: $tags_link"
+        else
+          write_body '{}'
+        fi
+        printf '%s' "$tags_status"
+        ;;
+    esac
     ;;
   https://ghcr.io/v2/*/manifests/*)
     if [ "$manifest_status" = 200 ]; then
@@ -1086,6 +1103,50 @@ write_curl_config "tags_body='[\"latest\",\"v0.9.0\",\"v0.10.0\",\"v0.10.0-rc1\"
   "manifest_digest=$DIGEST_B" "models_status=200" "models_sha=$SHA_PROF"
 run_bump --auto
 assert_output_has new_image "${IMAGE_REPO}:v0.10.0@${DIGEST_B}" "auto selects highest semantic tag"
+
+# Tag pagination follows next links and selects across every page.
+reset_case
+set_image_default "$PIN_A"
+set_auto_catalog "$SHA_PROF"
+write_curl_config "tags_body='[\"v0.51.4\"]'" \
+  "tags_link='<https://ghcr.io/v2/jaedync/crucible-strix-halo/tags/list?n=1000&last=v0.51.4>; rel=\"next\"'" \
+  "tags_page2_body='[\"v0.9.0\",\"v0.52.0\"]'" \
+  "manifest_digest=$DIGEST_B" "models_status=200" "models_sha=$SHA_PROF"
+run_bump --auto
+assert_rc 0 "auto paginated tags exits 0"
+assert_output_has new_image "${IMAGE_REPO}:v0.52.0@${DIGEST_B}" "auto selects highest semantic tag across pages"
+assert_log_has "$CURL_URL_LOG" 'tags/list?n=1000&last=v0.51.4' "auto requests the next GHCR tag page"
+
+# Manual TARGET can resolve a tag that is only present on a later page.
+reset_case
+set_image_default "$PIN_A"
+set_auto_catalog "$SHA_PROF"
+write_curl_config "tags_body='[\"v0.51.4\"]'" \
+  "tags_link='</v2/jaedync/crucible-strix-halo/tags/list?n=1000&last=v0.51.4>; rel=\"next\"'" \
+  "tags_page2_body='[\"v0.9.0\"]'" \
+  "manifest_digest=$DIGEST_B" "models_status=200" "models_sha=$SHA_PROF"
+export TARGET=v0.9.0
+run_bump --auto
+unset TARGET
+assert_rc 0 "auto manual target on a later page exits 0"
+assert_output_has new_image "${IMAGE_REPO}:v0.9.0@${DIGEST_B}" "auto manual target resolves across pages"
+assert_log_has "$CURL_URL_LOG" 'tags/list?n=1000&last=v0.51.4' "auto manual target requests the next page"
+
+# A failed later page is unverified and cannot produce a speculative rewrite.
+reset_case
+set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
+set_auto_catalog "$SHA_OTHER"
+cp "$TREPO/nixos/module.nix" "$WORK/module.before"
+write_curl_config "tags_body='[\"v0.55.0\"]'" \
+  "tags_link='<https://ghcr.io/v2/jaedync/crucible-strix-halo/tags/list?n=1000&last=v0.55.0>; rel=\"next\"'" \
+  "tags_page2_status=500" "manifest_digest=$DIGEST_B" \
+  "models_status=200" "models_sha=$SHA_OTHER"
+run_bump --auto
+assert_rc 2 "auto failed later tag page exits 2 without a verified change"
+assert_output_has image_probe failed "auto failed later tag page reports image probe failure"
+assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto failed later tag page leaves module untouched"
+assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto failed later tag page leaves profiles untouched"
+assert_log_has "$CURL_URL_LOG" 'tags/list?n=1000&last=v0.55.0' "auto failed later tag page requests the next page"
 
 # Manual TARGET selects an exact published tag instead of the newest.
 reset_case

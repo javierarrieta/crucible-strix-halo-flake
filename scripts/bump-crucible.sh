@@ -265,11 +265,34 @@ auto_out() {
 GHCR_TAG=""
 GHCR_TAG_ERR=""
 
+# ghcr_next_link <headers-file>: print the URL from a Link header whose
+# relation is next. GHCR uses absolute URLs; relative URLs are resolved by the
+# caller. The parser handles multiple comma-separated links and CRLF headers.
+ghcr_next_link() {
+  awk '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (tolower(line) ~ /^[[:space:]]*link:/) {
+        sub(/^[^:]*:[[:space:]]*/, "", line)
+        count = split(line, parts, /,[[:space:]]*/)
+        for (i = 1; i <= count; i++) {
+          if (tolower(parts[i]) ~ /rel="next"/) {
+            if (match(parts[i], /<[^>]+>/)) {
+              print substr(parts[i], RSTART + 1, RLENGTH - 2)
+            }
+          }
+        }
+      }
+    }
+  ' "$1" | tail -n1
+}
+
 # Resolve the newest plain semantic-version tag, or an exact TARGET when the
 # workflow manually supplies one. Network and response failures are reported
 # through GHCR_TAG_ERR rather than being mistaken for an empty upstream.
 ghcr_latest_tag() {
-  local repo_path="${IMAGE_REPO#ghcr.io/}" token tag_list rc=0
+  local repo_path="${IMAGE_REPO#ghcr.io/}" token tag_list next_url rc=0
   GHCR_TAG=""
   GHCR_TAG_ERR=""
 
@@ -287,22 +310,63 @@ ghcr_latest_tag() {
     return 0
   fi
 
-  HTTP_STATUS="$(curl -sS -o "$WORK/tags.json" -w '%{http_code}' \
-    -H "Authorization: Bearer $token" \
-    --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
-    -- "${GHCR}/v2/${repo_path}/tags/list?n=1000" 2>"$WORK/err")" || rc=$?
-  if [ "$rc" -ne 0 ] || [ "$HTTP_STATUS" != "200" ]; then
-    GHCR_TAG_ERR="tag request for ${repo_path} failed (http ${HTTP_STATUS:-none}, curl rc $rc)"
-    return 0
-  fi
-  if ! jq -e 'type == "object" and (.tags | type == "array")' \
-    "$WORK/tags.json" >/dev/null 2>&1; then
-    GHCR_TAG_ERR="ghcr returned an invalid tag list for ${repo_path}"
-    return 0
-  fi
+  next_url="${GHCR}/v2/${repo_path}/tags/list?n=1000"
+  : > "$WORK/tags.all"
+  : > "$WORK/tags.visited"
+  while [ -n "$next_url" ]; do
+    # A repeated URL would otherwise make a broken Link header loop forever.
+    if grep -qxF -- "$next_url" "$WORK/tags.visited"; then
+      GHCR_TAG_ERR="ghcr returned a repeated tag pagination link for ${repo_path}"
+      return 0
+    fi
+    printf '%s\n' "$next_url" >> "$WORK/tags.visited"
+    : > "$WORK/tags.json"
+    : > "$WORK/tags.headers"
+    rc=0
+    HTTP_STATUS="$(curl -sS -o "$WORK/tags.json" -D "$WORK/tags.headers" \
+      -w '%{http_code}' -H "Authorization: Bearer $token" \
+      --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+      -- "$next_url" 2>"$WORK/err")" || rc=$?
+    if [ "$rc" -ne 0 ] || [ "$HTTP_STATUS" != "200" ]; then
+      GHCR_TAG_ERR="tag request for ${repo_path} failed (http ${HTTP_STATUS:-none}, curl rc $rc)"
+      return 0
+    fi
+    if ! jq -e 'type == "object" and (.tags | type == "array")' \
+      "$WORK/tags.json" >/dev/null 2>&1; then
+      GHCR_TAG_ERR="ghcr returned an invalid tag list for ${repo_path}"
+      return 0
+    fi
+    if ! jq -r '.tags[]? | select(type == "string")' \
+      "$WORK/tags.json" >> "$WORK/tags.all"; then
+      GHCR_TAG_ERR="could not read the tag list for ${repo_path}"
+      return 0
+    fi
 
-  if ! tag_list="$(jq -r '.tags[]? | select(type == "string")' "$WORK/tags.json" \
-    | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)"; then
+    if ! next_url="$(ghcr_next_link "$WORK/tags.headers")"; then
+      GHCR_TAG_ERR="could not parse the tag pagination headers for ${repo_path}"
+      return 0
+    fi
+    if [ -z "$next_url" ]; then
+      if grep -qi 'rel="next"' "$WORK/tags.headers"; then
+        GHCR_TAG_ERR="ghcr returned an invalid next link for ${repo_path}"
+        return 0
+      fi
+      break
+    fi
+    case "$next_url" in
+      /*) next_url="${GHCR}${next_url}" ;;
+    esac
+    # Never forward the registry bearer token to a different origin or path.
+    case "$next_url" in
+      "${GHCR}/v2/${repo_path}/tags/list?"*) ;;
+      *)
+        GHCR_TAG_ERR="ghcr returned an unsafe next link for ${repo_path}"
+        return 0
+        ;;
+    esac
+  done
+
+  if ! tag_list="$(grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' "$WORK/tags.all" | sort -V)"; then
     GHCR_TAG_ERR="no semantic-version tags found for ${IMAGE_REPO}"
     return 0
   fi
