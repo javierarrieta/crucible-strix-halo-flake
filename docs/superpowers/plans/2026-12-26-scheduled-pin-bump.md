@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add scheduled and manually dispatched PR automation for the Crucible image and only the `nemochunk` weight revision.
+**Goal:** Add scheduled and manually dispatched PR automation for the Crucible image and only the `nemochonk` weight revision.
 
 **Architecture:** Extend `scripts/bump-crucible.sh` with an `--auto` mode that resolves and patches the two approved pins. Add a GitHub Actions workflow that uses that mode's outputs to commit and open a reviewable PR, while the existing CI workflow validates the PR.
 
@@ -12,8 +12,9 @@
 
 ## Global Constraints
 
-- Automated scope is exactly the Crucible image default in `nixos/module.nix` and `.nemochunk.revision` in `nixos/profiles.json`; the other 12 profiles, host overrides, `flake.lock`, and `nixpkgs` are unchanged.
+- Automated scope is exactly the Crucible image default in `nixos/module.nix` and `.nemochonk.revision` in `nixos/profiles.json`; the other 12 profiles, host overrides, `flake.lock`, and `nixpkgs` are unchanged.
 - No automatic merge, image pull, weights download, deploy, or service restart is permitted.
+- Do not copy upstream release notes or author names into the PR body; refuse mention-shaped handles before publication.
 - Image pins are `ghcr.io/jaedync/crucible-strix-halo:<tag>@sha256:<64 lowercase hex>`; weight pins are 40 lowercase hexadecimal commit SHAs.
 - Preserve the existing bounded network settings: `CONNECT_TIMEOUT=10`, `MAX_TIME=45`, and `LS_REMOTE_TIMEOUT=30`.
 - Use the existing exit meanings: `0` for a successful no-change or reviewable-change run, `2` when no verified change exists but a required probe failed, and `3` for usage, tooling, catalog, or ambiguous-pin errors.
@@ -59,7 +60,7 @@ Add this case before the existing manifest case in the stub's `case "$url"` stat
 ```bash
 https://ghcr.io/v2/*/tags/list*)
   if [ "$tags_status" = 200 ]; then
-    write_body "$tags_body"
+    write_body "{\"tags\":$tags_body}"
   else
     write_body '{}'
   fi
@@ -92,8 +93,8 @@ assert_output_has() { # key expected desc
 Add this helper after `set_image_default`:
 
 ```bash
-set_auto_catalog() { # current nemochunk revision
-  jq --arg rev "$1" '.nemochunk.revision = $rev' \
+set_auto_catalog() { # current nemochonk revision
+  jq --arg rev "$1" '.nemochonk.revision = $rev' \
     "$TREPO/nixos/profiles.json" > "$WORK/auto-profiles.json"
   mv "$WORK/auto-profiles.json" "$TREPO/nixos/profiles.json"
   cp "$TREPO/nixos/profiles.json" "$WORK/profiles.before"
@@ -103,7 +104,7 @@ set_auto_catalog() { # current nemochunk revision
 Add the following cases before the final status check. They deliberately use the real shipped catalog so unrelated entries are checked for preservation.
 
 ```bash
-# Image-only: latest v0.55.0 has a new digest; nemochunk is unchanged.
+# Image-only: latest v0.55.0 has a new digest; nemochonk is unchanged.
 reset_case
 set_image_default "$PIN_A"
 set_auto_catalog "$SHA_PROF"
@@ -119,7 +120,7 @@ replace_image_default_in "$WORK/module.expected" "${IMAGE_REPO}:v0.55.0@${DIGEST
 assert_files_equal "$WORK/module.expected" "$TREPO/nixos/module.nix" "auto image-only writes only the image pin"
 assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto image-only leaves profiles byte-identical"
 
-# Weights-only: the image is current and nemochunk moves to a new SHA.
+# Weights-only: the image is current and nemochonk moves to a new SHA.
 reset_case
 set_image_default "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
 set_auto_catalog "$SHA_PROF"
@@ -129,9 +130,9 @@ run_bump --auto
 assert_rc 0 "auto weights-only exits 0"
 assert_output_has image_changed false "auto weights-only leaves image unchanged"
 assert_output_has weights_changed true "auto weights-only sets weights_changed"
-assert_json_eq "$TREPO/nixos/profiles.json" '.nemochunk.revision' "$SHA_OTHER" "auto weights-only writes the new SHA"
-assert_eq "$(jq -S 'del(.nemochunk.revision)' "$WORK/profiles.before")" \
-  "$(jq -S 'del(.nemochunk.revision)' "$TREPO/nixos/profiles.json")" \
+assert_json_eq "$TREPO/nixos/profiles.json" '.nemochonk.revision' "$SHA_OTHER" "auto weights-only writes the new SHA"
+assert_eq "$(jq -S 'del(.nemochonk.revision)' "$WORK/profiles.before")" \
+  "$(jq -S 'del(.nemochonk.revision)' "$TREPO/nixos/profiles.json")" \
   "auto weights-only preserves all other catalog data"
 
 # Combined: both artifacts move and both files are patched.
@@ -143,9 +144,9 @@ write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\"]'" \
 run_bump --auto
 assert_rc 0 "auto combined exits 0"
 assert_output_has changed true "auto combined sets changed"
-assert_json_eq "$TREPO/nixos/profiles.json" '.nemochunk.revision' "$SHA_OTHER" "auto combined writes weights"
-assert_eq "$(jq -S 'del(.nemochunk.revision)' "$WORK/profiles.before")" \
-  "$(jq -S 'del(.nemochunk.revision)' "$TREPO/nixos/profiles.json")" \
+assert_json_eq "$TREPO/nixos/profiles.json" '.nemochonk.revision' "$SHA_OTHER" "auto combined writes weights"
+assert_eq "$(jq -S 'del(.nemochonk.revision)' "$WORK/profiles.before")" \
+  "$(jq -S 'del(.nemochonk.revision)' "$TREPO/nixos/profiles.json")" \
   "auto combined preserves all other catalog data"
 
 # Unchanged: both probes succeed and neither file is rewritten.
@@ -194,7 +195,7 @@ run_bump --auto
 assert_rc 0 "auto weights change survives image probe failure"
 assert_output_has image_probe failed "auto weights change reports image probe failure"
 assert_output_has weights_changed true "auto weights change survives image probe failure"
-assert_json_eq "$TREPO/nixos/profiles.json" '.nemochunk.revision' "$SHA_OTHER" "auto image probe failure still writes weights"
+assert_json_eq "$TREPO/nixos/profiles.json" '.nemochonk.revision' "$SHA_OTHER" "auto image probe failure still writes weights"
 assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto image probe failure leaves module byte-identical"
 
 # No verified change plus a failed probe is a visible failure, not a no-op.
@@ -234,7 +235,7 @@ assert_output_has new_image "${IMAGE_REPO}:v0.9.0@${DIGEST_B}" "auto manual targ
 # Malformed input fails before any registry request.
 reset_case
 set_image_default "$PIN_A"
-printf '%s\n' '{"nemochunk":{"repo":"owner/repo"}}' > "$TREPO/nixos/profiles.json"
+printf '%s\n' '{"nemochonk":{"repo":"owner/repo"}}' > "$TREPO/nixos/profiles.json"
 cp "$TREPO/nixos/profiles.json" "$WORK/profiles.before"
 run_bump --auto
 assert_rc 3 "auto refuses malformed input before network"
@@ -341,9 +342,9 @@ if [ "$weights_probe" = ok ] && [ "$cur_weights" != "$HF_HEAD_SHA" ]; then
 fi
 ```
 
-Require the current image to contain exactly one valid digest and the current `nemochunk` revision to be a full SHA before any network request. Read `.nemochunk.repo` and `.nemochunk.revision` with `jq`; refuse a missing `nemochunk` entry. Validate the whole catalog with `catalog_problems` before probing, but do not run `check_all`, since that would incorrectly check the other 12 profiles.
+Require the current image to contain exactly one valid digest and the current `nemochonk` revision to be a full SHA before any network request. Read `.nemochonk.repo` and `.nemochonk.revision` with `jq`; refuse a missing `nemochonk` entry. Validate the whole catalog with `catalog_problems` before probing, but do not run `check_all`, since that would incorrectly check the other 12 profiles.
 
-For rewriting, use temporary files in the same directories and validate both temporary outputs before installing either one. The module rewrite must replace only the existing image default line. The catalog rewrite must change only `.nemochunk.revision`; assert all other entries and fields with `jq -S` in the tests. If a rewrite or validation fails, remove temporary files and leave the shipped files unchanged.
+For rewriting, use temporary files in the same directories and validate both temporary outputs before installing either one. The module rewrite must replace only the existing image default line. The catalog rewrite must change only `.nemochonk.revision`; assert all other entries and fields with `jq -S` in the tests. If a rewrite or validation fails, remove temporary files and leave the shipped files unchanged.
 
 Compute the aggregate flag before emitting outputs:
 
@@ -358,14 +359,14 @@ Emit these branch/title rules before returning:
 
 ```bash
 if [ "$image_changed" = true ] && [ "$weights_changed" = true ]; then
-  branch="bump/crucible-${GHCR_TAG}-${GHCR_DIGEST#sha256:}-nemochunk-${HF_HEAD_SHA}"
-  pr_title="bump: crucible ${cur_tag} -> ${GHCR_TAG}, nemochunk -> ${HF_HEAD_SHA:0:7}"
+  branch="bump/crucible-${GHCR_TAG}-${GHCR_DIGEST#sha256:}-nemochonk-${HF_HEAD_SHA}"
+  pr_title="bump: crucible ${cur_tag} -> ${GHCR_TAG}, nemochonk -> ${HF_HEAD_SHA:0:7}"
 elif [ "$image_changed" = true ]; then
   branch="bump/crucible-${GHCR_TAG}-${GHCR_DIGEST#sha256:}"
   pr_title="bump: crucible ${cur_tag} -> ${GHCR_TAG}"
 else
-  branch="bump/nemochunk-${HF_HEAD_SHA}"
-  pr_title="bump: nemochunk -> ${HF_HEAD_SHA:0:7}"
+  branch="bump/nemochonk-${HF_HEAD_SHA}"
+  pr_title="bump: nemochonk -> ${HF_HEAD_SHA:0:7}"
 fi
 ```
 
@@ -418,7 +419,7 @@ git commit -m "feat: add automatic Crucible pin bump mode"
 Use this workflow structure, with the schedule `23 5 * * *` and the optional `version` dispatch input passed as `TARGET`:
 
 ```yaml
-name: Bump Crucible image and nemochunk weights
+name: Bump Crucible image and nemochonk weights
 
 on:
   schedule:
@@ -469,7 +470,7 @@ jobs:
             echo "An open PR for ${BRANCH} already exists; not opening another."
             exit 0
           fi
-          if timeout 30 git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null 2>&1; then
+          if GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null 2>&1; then
             echo "Remote branch ${BRANCH} exists without an open PR; refusing to overwrite it."
             exit 0
           fi
@@ -484,9 +485,9 @@ jobs:
               echo "| image | \`${CURRENT_IMAGE}\` | *unchanged or unverified* |"
             fi
             if [ "$WEIGHTS_CHANGED" = true ]; then
-              echo "| nemochunk | \`${CURRENT_WEIGHTS}\` | \`${NEW_WEIGHTS}\` |"
+              echo "| nemochonk | \`${CURRENT_WEIGHTS}\` | \`${NEW_WEIGHTS}\` |"
             else
-              echo "| nemochunk | \`${CURRENT_WEIGHTS:-unpinned}\` | *unchanged or unverified* |"
+              echo "| nemochonk | \`${CURRENT_WEIGHTS:-unpinned}\` | *unchanged or unverified* |"
             fi
             if [ "$IMAGE_PROBE" = failed ]; then
               echo
@@ -494,14 +495,18 @@ jobs:
             fi
             if [ "$WEIGHTS_PROBE" = failed ]; then
               echo
-              echo "> Weights probe failed; nemochunk was not changed."
+              echo "> Weights probe failed; nemochonk was not changed."
             fi
             echo
-            echo "- [ ] Review the image contract and nemochunk checkpoint compatibility"
+            echo "- [ ] Review the image contract and nemochonk checkpoint compatibility"
             echo "- [ ] Merge manually, then pull/deploy on the target host"
             echo
             echo "No image, weights, deploy, or restart was performed by this automation."
           } > "$BODY_FILE"
+          if grep -Eq '(^|[^[:alnum:]_])@[A-Za-z0-9_-]+' "$BODY_FILE"; then
+            echo "Refusing to open a PR with mention-shaped handles in its body." >&2
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
@@ -547,6 +552,31 @@ grep -qF -- '--body-file "$BODY_FILE"' "$workflow" \
 grep -qF '## What moved' "$workflow" \
   && ok "workflow PR body includes the before/after table" \
   || fail "workflow PR body includes the before/after table"
+grep -qF "if grep -Eq '(^|[^[:alnum:]_])@[A-Za-z0-9_-]+' \"\$BODY_FILE\"" "$workflow" \
+  && ok "workflow refuses mention-shaped handles" \
+  || fail "workflow refuses mention-shaped handles"
+if grep -Eq 'CHANGELOG|commit_list|upstream commits' "$workflow"; then
+  fail "workflow does not copy upstream release notes or commit prose"
+else
+  ok "workflow does not copy upstream release notes or commit prose"
+fi
+
+mention_re='(^|[^[:alnum:]_])@[A-Za-z0-9_-]+'
+if printf '%s\n' 'Thanks @alice for the report' | grep -Eq "$mention_re"; then
+  ok "mention guard detects author handles"
+else
+  fail "mention guard detects author handles"
+fi
+if printf '%s\n' 'ghcr.io/jaedync/crucible-strix-halo:v0.55.0@sha256:abcdef' | grep -Eq "$mention_re"; then
+  fail "mention guard ignores image digest separators"
+else
+  ok "mention guard ignores image digest separators"
+fi
+if printf '%s\n' 'email foo@example.com' | grep -Eq "$mention_re"; then
+  fail "mention guard ignores email addresses"
+else
+  ok "mention guard ignores email addresses"
+fi
 ```
 
 - [ ] **Step 3: Validate the workflow and script**
@@ -579,10 +609,10 @@ Change the section 9 introduction from “Three modes; only two of them write”
 
 ```markdown
 - **`--auto`** discovers the newest published Crucible image tag and the
-  `nemochunk` Hugging Face default-branch revision, then rewrites only pins
+  `nemochonk` Hugging Face default-branch revision, then rewrites only pins
   that moved. `.github/workflows/bump-crucible.yml` runs it daily and on manual
   dispatch, and opens a reviewable PR for image-only, weights-only, or combined
-  changes. Only `nemochunk` is included; the other profiles remain manual.
+  changes. Only `nemochonk` is included; the other profiles remain manual.
   The workflow never merges, pulls, deploys, or restarts anything.
 ```
 

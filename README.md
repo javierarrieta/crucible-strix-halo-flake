@@ -391,11 +391,12 @@ profile.
 
 ## 9. Bumping pins
 
-`scripts/bump-crucible.sh` refreshes the pins this flake ships. Three modes;
-only two of them write:
+`scripts/bump-crucible.sh` refreshes the pins this flake ships. Four modes;
+three of them write:
 
 ```bash
 scripts/bump-crucible.sh --check                                  # read-only
+scripts/bump-crucible.sh --auto                                   # discovers and rewrites changed pins
 scripts/bump-crucible.sh --image <name:tag>                       # rewrites nixos/module.nix
 scripts/bump-crucible.sh --set-profile <name> --repo <owner/repo> [--rev <ref>]
                                                                    # rewrites nixos/profiles.json
@@ -429,6 +430,14 @@ scripts/bump-crucible.sh --set-profile <name> --repo <owner/repo> [--rev <ref>]
   change. Re-run the suites — the catalog feeds the rendered units, so
   `./tests/test-unit-invariance.sh` and `./tests/test-eval-errors.sh` are the
   ones that can notice.
+- **`--auto`** discovers the newest published Crucible image tag and the
+  `nemochonk` Hugging Face default-branch revision, then rewrites only pins
+  that moved. `.github/workflows/bump-crucible.yml` runs it daily and on manual
+  dispatch, and opens a reviewable PR for image-only, weights-only, or combined
+  changes. Only `nemochonk` is included; the other profiles remain manual.
+  The workflow never merges, pulls, deploys, or restarts anything. Its PR body
+  contains only pin changes and review text, never upstream release notes or
+  author names; mention-shaped handles are refused before publication.
 
 ## 10. Testing
 
@@ -494,9 +503,3 @@ Not implemented here, deliberately:
   choose a profile, run the first weight download, migrate clients from
   `halogen-current` to Crucible's model id, swap the health-gate check, and do
   the GTT mutual-exclusion rollout.
-- **Scheduled bump CI**: this repo does ship a test workflow
-  (`.github/workflows/ci.yml` — the six suites and the verification gate on
-  every pull request and push to `main`, see [Testing](#10-testing)), but not
-  a scheduled bump workflow like halogen-flash-flake's
-  `.github/workflows/bump-image.yml`, which opens a PR when upstream moves.
-  `scripts/bump-crucible.sh --check` is the piece that would drive one.
