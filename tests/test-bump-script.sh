@@ -1107,6 +1107,51 @@ assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto duplica
 assert_log_empty "$CURL_LOG" "auto duplicate defaults make no registry requests"
 
 # ===========================================================================
+echo "== workflow guards =="
+# ===========================================================================
+workflow="$REPO/.github/workflows/bump-crucible.yml"
+grep -qF 'gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open' "$workflow" \
+  && ok "workflow checks for an existing open PR" \
+  || fail "workflow checks for an existing open PR"
+grep -qF 'timeout 30 git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}"' "$workflow" \
+  && ok "workflow refuses to overwrite an existing remote branch" \
+  || fail "workflow refuses to overwrite an existing remote branch"
+grep -qF "if: steps.bump.outputs.changed == 'true'" "$workflow" \
+  && ok "workflow gates PR creation on changed=true" \
+  || fail "workflow gates PR creation on changed=true"
+grep -qF -- '--body-file "$BODY_FILE"' "$workflow" \
+  && ok "workflow uses a structured PR body" \
+  || fail "workflow uses a structured PR body"
+grep -qF '## What moved' "$workflow" \
+  && ok "workflow PR body includes the before/after table" \
+  || fail "workflow PR body includes the before/after table"
+grep -qF "if grep -Eq '(^|[^[:alnum:]_])@[A-Za-z0-9_-]+' \"\$BODY_FILE\"" "$workflow" \
+  && ok "workflow refuses mention-shaped handles" \
+  || fail "workflow refuses mention-shaped handles"
+if grep -Eq 'CHANGELOG|commit_list|upstream commits' "$workflow"; then
+  fail "workflow does not copy upstream release notes or commit prose"
+else
+  ok "workflow does not copy upstream release notes or commit prose"
+fi
+
+mention_re='(^|[^[:alnum:]_])@[A-Za-z0-9_-]+'
+if printf '%s\n' 'Thanks @alice for the report' | grep -Eq "$mention_re"; then
+  ok "mention guard detects author handles"
+else
+  fail "mention guard detects author handles"
+fi
+if printf '%s\n' 'ghcr.io/jaedync/crucible-strix-halo:v0.55.0@sha256:abcdef' | grep -Eq "$mention_re"; then
+  fail "mention guard ignores image digest separators"
+else
+  ok "mention guard ignores image digest separators"
+fi
+if printf '%s\n' 'email foo@example.com' | grep -Eq "$mention_re"; then
+  fail "mention guard ignores email addresses"
+else
+  ok "mention guard ignores email addresses"
+fi
+
+# ===========================================================================
 if [ "$status" -ne 0 ]; then
   echo "bump-script suite: FAILED"
   exit 1

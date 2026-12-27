@@ -1,0 +1,123 @@
+name: Bump Crucible image and nemochonk weights
+
+on:
+  schedule:
+    # Off the hour to avoid the busiest GitHub scheduler window.
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Target image tag (default: newest published on GHCR)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: bump-crucible-${{ github.event_name }}
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and patch pins
+        id: bump
+        env:
+          TARGET: ${{ inputs.version }}
+        run: ./scripts/bump-crucible.sh --auto
+
+      - name: Open the bump PR
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.bump.outputs.branch }}
+          PR_TITLE: ${{ steps.bump.outputs.pr_title }}
+          CURRENT_IMAGE: ${{ steps.bump.outputs.current_image }}
+          NEW_IMAGE: ${{ steps.bump.outputs.new_image }}
+          CURRENT_WEIGHTS: ${{ steps.bump.outputs.current_weights }}
+          NEW_WEIGHTS: ${{ steps.bump.outputs.new_weights }}
+          IMAGE_CHANGED: ${{ steps.bump.outputs.image_changed }}
+          WEIGHTS_CHANGED: ${{ steps.bump.outputs.weights_changed }}
+          IMAGE_PROBE: ${{ steps.bump.outputs.image_probe }}
+          WEIGHTS_PROBE: ${{ steps.bump.outputs.weights_probe }}
+          BODY_FILE: ${{ runner.temp }}/crucible-bump-body.md
+        run: |
+          set -euo pipefail
+
+          # Never pile up duplicate branches or PRs on a daily schedule.
+          if gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open \
+               --json number | jq -e 'length > 0' > /dev/null; then
+            echo "An open PR for ${BRANCH} already exists; not opening another."
+            exit 0
+          fi
+          if GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null 2>&1; then
+            echo "Remote branch ${BRANCH} exists without an open PR; refusing to overwrite it."
+            exit 0
+          fi
+
+          # Keep upstream release notes and author names out of this body.
+          # The body is generated only from reviewed pin values and review text.
+          {
+            echo "## What moved"
+            echo
+            echo "| artifact | pinned before | upstream now |"
+            echo "|---|---|---|"
+            if [ "$IMAGE_CHANGED" = true ]; then
+              echo "| image | \`${CURRENT_IMAGE}\` | \`${NEW_IMAGE}\` |"
+            else
+              echo "| image | \`${CURRENT_IMAGE}\` | *unchanged or unverified* |"
+            fi
+            if [ "$WEIGHTS_CHANGED" = true ]; then
+              echo "| nemochonk | \`${CURRENT_WEIGHTS}\` | \`${NEW_WEIGHTS}\` |"
+            else
+              echo "| nemochonk | \`${CURRENT_WEIGHTS:-unpinned}\` | *unchanged or unverified* |"
+            fi
+            if [ "$IMAGE_PROBE" = failed ]; then
+              echo
+              echo "> Image probe failed; the image was not changed."
+            fi
+            if [ "$WEIGHTS_PROBE" = failed ]; then
+              echo
+              echo "> Weights probe failed; nemochonk was not changed."
+            fi
+            echo
+            echo "- [ ] Review the image contract and nemochonk checkpoint compatibility"
+            echo "- [ ] Merge manually, then pull/deploy on the target host"
+            echo
+            echo "No image, weights, deploy, or restart was performed by this automation."
+          } > "$BODY_FILE"
+
+          # GitHub treats a bare @handle as a mention. Fail closed rather than
+          # ever publishing a body that could ping an upstream reporter.
+          if grep -Eq '(^|[^[:alnum:]_])@[A-Za-z0-9_-]+' "$BODY_FILE"; then
+            echo "Refusing to open a PR with mention-shaped handles in its body." >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add nixos/module.nix nixos/profiles.json
+          git commit -m "$PR_TITLE"
+          git push -u origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" --title "$PR_TITLE" \
+            --body-file "$BODY_FILE"
+
+      - name: Record the outcome
+        if: always()
+        env:
+          OUTCOME: ${{ steps.bump.outputs.outcome }}
+          CHANGED: ${{ steps.bump.outputs.changed }}
+          IMAGE_PROBE: ${{ steps.bump.outputs.image_probe }}
+          WEIGHTS_PROBE: ${{ steps.bump.outputs.weights_probe }}
+        run: |
+          {
+            echo "Outcome: ${OUTCOME}"
+            echo "Changed: ${CHANGED}"
+            echo "Image probe: ${IMAGE_PROBE}"
+            echo "Weights probe: ${WEIGHTS_PROBE}"
+          } >> "$GITHUB_STEP_SUMMARY"
