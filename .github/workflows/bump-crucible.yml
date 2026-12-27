@@ -1,0 +1,126 @@
+name: Bump Crucible image and nemochonk weights
+
+on:
+  schedule:
+    # Off the hour to avoid the busiest GitHub scheduler window.
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Target image tag (default: newest published on GHCR)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: bump-crucible
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve and patch pins
+        id: bump
+        env:
+          TARGET: ${{ inputs.version }}
+        run: ./scripts/bump-crucible.sh --auto
+
+      - name: Install Nix for bump validation
+        if: steps.bump.outputs.changed == 'true'
+        uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Run bump validation suites
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          bash tests/test-eval-errors.sh
+          bash tests/test-profile-catalog.sh
+          bash tests/test-unit-invariance.sh
+          bash tests/test-pull-script.sh
+          bash tests/test-weights-script.sh
+          bash tests/test-bump-script.sh
+          bash tests/test-verify-units.sh
+          bash scripts/verify-units.sh
+
+      - name: Open the bump PR
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.bump.outputs.branch }}
+          PR_TITLE: ${{ steps.bump.outputs.pr_title }}
+          CURRENT_IMAGE: ${{ steps.bump.outputs.current_image }}
+          NEW_IMAGE: ${{ steps.bump.outputs.new_image }}
+          CURRENT_WEIGHTS: ${{ steps.bump.outputs.current_weights }}
+          NEW_WEIGHTS: ${{ steps.bump.outputs.new_weights }}
+          IMAGE_CHANGED: ${{ steps.bump.outputs.image_changed }}
+          WEIGHTS_CHANGED: ${{ steps.bump.outputs.weights_changed }}
+          IMAGE_PROBE: ${{ steps.bump.outputs.image_probe }}
+          WEIGHTS_PROBE: ${{ steps.bump.outputs.weights_probe }}
+          BODY_FILE: ${{ runner.temp }}/crucible-bump-body.md
+        run: |
+          set -euo pipefail
+
+          # Keep upstream release notes and author names out of this body.
+          # The body is generated only from reviewed pin values and review text.
+          {
+            echo "## What moved"
+            echo
+            echo "| artifact | pinned before | upstream now |"
+            echo "|---|---|---|"
+            if [ "$IMAGE_CHANGED" = true ]; then
+              echo "| image | \`${CURRENT_IMAGE}\` | \`${NEW_IMAGE}\` |"
+            else
+              echo "| image | \`${CURRENT_IMAGE}\` | *unchanged or unverified* |"
+            fi
+            if [ "$WEIGHTS_CHANGED" = true ]; then
+              echo "| nemochonk | \`${CURRENT_WEIGHTS}\` | \`${NEW_WEIGHTS}\` |"
+            else
+              echo "| nemochonk | \`${CURRENT_WEIGHTS:-unpinned}\` | *unchanged or unverified* |"
+            fi
+            if [ "$IMAGE_PROBE" = failed ]; then
+              echo
+              echo "> Image probe failed; the image was not changed."
+            fi
+            if [ "$WEIGHTS_PROBE" = failed ]; then
+              echo
+              echo "> Weights probe failed; nemochonk was not changed."
+            fi
+            echo
+            echo "- [ ] Review the image contract and nemochonk checkpoint compatibility"
+            echo "- [ ] Merge manually, then pull/deploy on the target host"
+            echo
+            echo "No image, weights, deploy, or restart was performed by this automation."
+          } > "$BODY_FILE"
+
+          ./scripts/bump-crucible-pr.sh create
+
+      - name: Record the outcome
+        if: always()
+        env:
+          OUTCOME: ${{ steps.bump.outputs.outcome }}
+          CHANGED: ${{ steps.bump.outputs.changed }}
+          IMAGE_PROBE: ${{ steps.bump.outputs.image_probe }}
+          WEIGHTS_PROBE: ${{ steps.bump.outputs.weights_probe }}
+          IMAGE_REASON: ${{ steps.bump.outputs.image_reason }}
+          CURRENT_IMAGE: ${{ steps.bump.outputs.current_image }}
+          NEW_IMAGE: ${{ steps.bump.outputs.new_image }}
+          CURRENT_WEIGHTS: ${{ steps.bump.outputs.current_weights }}
+          NEW_WEIGHTS: ${{ steps.bump.outputs.new_weights }}
+        run: |
+          {
+            echo "Outcome: ${OUTCOME:-tool-error}"
+            echo "Changed: ${CHANGED:-unknown}"
+            echo "Image probe: ${IMAGE_PROBE:-unknown} (${IMAGE_REASON:-unknown})"
+            echo "Weights probe: ${WEIGHTS_PROBE:-unknown}"
+            echo "Image: ${CURRENT_IMAGE} -> ${NEW_IMAGE}"
+            echo "nemochonk: ${CURRENT_WEIGHTS} -> ${NEW_WEIGHTS}"
+          } >> "$GITHUB_STEP_SUMMARY"
