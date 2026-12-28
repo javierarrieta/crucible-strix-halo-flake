@@ -479,8 +479,8 @@ grep -q '^CRUCIBLE_PULL_UNIT_StartLimitBurst=10$' <<< "$PA" \
   && ok "pull StartLimitBurst=10 in [Unit]" || fail "pull StartLimitBurst wrong"
 grep -q '^CRUCIBLE_PULL_UNIT_StartLimitIntervalSec=3600$' <<< "$PA" \
   && ok "pull StartLimitIntervalSec=3600 in [Unit]" || fail "pull StartLimitIntervalSec wrong"
-grep -q '^CRUCIBLE_PULL_CFG_TimeoutStartSec=30min$' <<< "$PA" \
-  && ok "pull TimeoutStartSec=30min" || fail "pull timeout wrong"
+grep -q '^CRUCIBLE_PULL_CFG_TimeoutStartSec=2h$' <<< "$PA" \
+  && ok "pull TimeoutStartSec=2h leaves room for the health wait" || fail "pull timeout wrong"
 grep -q '^CRUCIBLE_PULL_CFG_Restart=on-failure$' <<< "$PA" \
   && ok "pull Restart=on-failure (a pull killed by the timeout still retries)" || fail "pull Restart wrong"
 grep -q '^CRUCIBLE_PULL_CFG_RestartSec=60$' <<< "$PA" \
@@ -514,7 +514,8 @@ for kv in \
   "CRUCIBLE_DIGEST=${IMG_A#*@}" \
   "CRUCIBLE_LOCAL_IMAGE=localhost/crucible:pinned" \
   "CRUCIBLE_SERVICE_USER=root" \
-  "CRUCIBLE_STATE_DIR=/var/lib/crucible-pull"; do
+  "CRUCIBLE_STATE_DIR=/var/lib/crucible-pull" \
+  "CRUCIBLE_HEALTH_URL=http://127.0.0.1:8790/health"; do
   if env_has "$pull_env" "$kv"; then ok "pull Environment: $kv"; else fail "pull Environment missing $kv"; fi
 done
 

@@ -349,27 +349,31 @@ Pull unit (when `pull.enable`):
   apart) and a bounded unit-level backstop — `Restart = on-failure` (a failed
   oneshot **is** restarted), `RestartSec = 60`,
   `StartLimitBurst = 10` / `StartLimitIntervalSec = 3600`, and
-  `TimeoutStartSec = 30min` (halogen's value) — so a pull killed by
-  `TimeoutStartSec` still retries on a bounded schedule and then settles
-  `failed`. The 3600 s interval is deliberate: each start can spend ~30 s in
-  in-script retries plus `RestartSec = 60` before the next, so 10 starts span
-  ~13-15 minutes and a 600 s window could never reach the burst.
+  `TimeoutStartSec = 2h`. The 2 h timeout leaves room for the 1800 s health
+  wait. The script's persisted hand-off state is the primary storm bound;
+  systemd's start limit is only a backstop.
 - The hand-off marker (`published-image-id`) records `pending:<id>` before the
   tag moves and before the restart; failure to write that pending marker is
   fatal before the tag moves or any restart ("refusing hand-off"), so a
   failed marker write cannot leave the tag moved with no pending marker for
   the next retry to skip as completed, and a failed restart can never be
-  silently skipped as an absent marker. The pre-restart discovery inspects
-  `ActiveState` and `SubState` so failed/auto-restart units are included in
-  verification (an `is-active` check would return non-zero and skip exactly
-  the failed hand-offs); genuinely inactive/dead boot-queued units are
-  skipped.
+  silently skipped as an absent marker. The separate `handoff-state` file
+  records the pre-restart `ExecMainStartTimestamp`; a retry resumes that
+  hand-off instead of issuing another restart while the new process is
+  loading. Completion requires a changed timestamp, `ActiveState=active`,
+  and HTTP 200 from `/health`. The pre-restart discovery inspects `ActiveState`
+  and `SubState` so failed/auto-restart units are included in verification
+  (an `is-active` check would return non-zero and skip exactly the failed
+  hand-offs); genuinely inactive/dead boot-queued units are skipped.
 - Role units `After=`/`Wants=` the pull unit (ordering only, never
   `Requires=`): a dead registry must not take a running server down.
 
 Health gate integration:
 
 - `/health` answers 200 once the server is up and the port is bound.
+- The image pull hand-off also waits for this endpoint, not just systemd's
+  `ActiveState`; a slow but progressing activation is not a reason to restart
+  the engine again.
 - First weight load takes a few minutes (halogen's hours-long first start was
   its ~118 GiB weight *transfer*, not the load); the host's warmup window
   should be sized to that, and is a host-level decision (llm01's
