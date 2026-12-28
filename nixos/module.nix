@@ -194,6 +194,31 @@ let
   localImage = "localhost/crucible:pinned";
   runImage = if cfg.pull.enable then localImage else cfg.image;
 
+  # The pull unit checks readiness through the host-published endpoint. Wildcard
+  # binds are reached through loopback; a specific address is used as configured.
+  healthHost =
+    if bindAddressNormalized == "0.0.0.0" then "127.0.0.1"
+    else if bindAddressNormalized == "::" then "::1"
+    else bindAddressNormalized;
+  healthUrl =
+    let host = if lib.hasInfix ":" healthHost then "[${healthHost}]" else healthHost;
+    in "http://${host}:${toString cfg.port}/health";
+
+  # The probe connects to healthUrl, but Crucible validates the HTTP Host
+  # header against the effective allowlist. Use the first non-empty entry;
+  # entries without a port match any port, including the published cfg.port.
+  # An environment override replaces allowedHosts for the container as well.
+  effectiveEnvironment = profileEntry.environment // cfg.environment;
+  allowedHostsValue =
+    if effectiveEnvironment ? CRUCIBLE_ALLOWED_HOSTS
+    then effectiveEnvironment.CRUCIBLE_ALLOWED_HOSTS
+    else lib.concatStringsSep "," cfg.allowedHosts;
+  healthHostHeader =
+    let
+      hosts = lib.filter (h: h != "") (map lib.strings.trim (lib.splitString "," allowedHostsValue));
+    in
+    if hosts == [ ] then healthHost else lib.head hosts;
+
   # The single role unit. Spelled out rather than derived so the restart
   # target is obvious in the generated units.
   roleUnitNames = [ "crucible" ];
@@ -910,7 +935,7 @@ let
     # a no-op.
     #
     # Every binary whose absence breaks this unit outright — podman, systemctl,
-    # runuser, env — is named by store path. Do not add another one bare: what
+    # runuser, env, curl, date — is named by store path. Do not add another one bare: what
     # sits on a unit's PATH is a nixpkgs-internal default, not a contract, and
     # it moves when nixpkgs does. (`env` comes from coreutils, NOT util-linux —
     # halogen learned this the hard way.)
@@ -929,6 +954,10 @@ let
     }
 
     systemctl="${pkgs.systemd}/bin/systemctl"
+    curl="${pkgs.curl}/bin/curl"
+    date="${pkgs.coreutils}/bin/date"
+    healthUrl="$CRUCIBLE_HEALTH_URL"
+    healthHostHeader="$CRUCIBLE_HEALTH_HOST"
     restartUnits=${lib.escapeShellArg (lib.concatMapStringsSep " " (u: u + ".service") roleUnitNames)}
 
     # Where the "these bytes have been handed to the role units" marker lives.
@@ -937,6 +966,7 @@ let
     # it at a temp dir instead of needing root.
     stateDir=''${CRUCIBLE_STATE_DIR:-/var/lib/crucible-pull}
     markerFile="$stateDir/published-image-id"
+    handoffStateFile="$stateDir/handoff-state"
     # Image id resolved from the manifest-digest listing when the offline
     # fallback fires. Empty unless a digest match proved the bytes are local.
     digestId=""
@@ -960,10 +990,29 @@ let
       fi
     }
 
+    # Persist the pre-restart process timestamp before requesting a restart.
+    # The phase distinguishes a baseline written before try-restart from a
+    # request confirmed by systemd. A later pull-unit run can then resume a
+    # confirmed hand-off without killing the instance that is still loading
+    # weights. Subsequent lines are unit=timestamp pairs.
+    write_handoff_state() { # phase
+      local _phase="$1" _tmp="$handoffStateFile.tmp.$$" _u
+      {
+        printf '%s:%s\n' "$_phase" "$pinnedId"
+        for _u in $runningUnits; do
+          printf '%s=%s\n' "$_u" "''${beforeTs[$_u]}"
+        done
+      } > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+      if ! mv -T -- "$_tmp" "$handoffStateFile"; then
+        rm -f -- "$_tmp"
+        return 1
+      fi
+    }
+
     # Bounded self-healing for a run killed between the temp write and the
     # rename. Only files matching this run's marker name AND a numeric pid are
     # removed; the marker itself is never touched.
-    for _leftover in "$stateDir"/published-image-id.tmp.*; do
+    for _leftover in "$stateDir"/published-image-id.tmp.* "$stateDir"/handoff-state.tmp.*; do
       [ -f "$_leftover" ] || continue
       rm -f -- "$_leftover"
     done
@@ -1049,8 +1098,9 @@ let
     # that matters is `markerPresent`: an empty or unreadable marker is NOT the
     # absent case. Reading it as "nothing owed" is how a truncated write turns
     # into a silently undeployed bump, so a present-but-unusable marker falls
-    # through to the hand-off, which rewrites it as `pending:` and re-issues
-    # the restart.
+    # through to the hand-off. A confirmed saved handoff-state resumes that
+    # hand-off; an unconfirmed baseline or a legacy pending marker without
+    # state gets a controlled restart.
     markerPresent=0
     if [ -e "$markerFile" ] || [ -L "$markerFile" ]; then
       markerPresent=1
@@ -1119,61 +1169,158 @@ let
       }
 
       runningUnits=""
-      declare -A beforeTs
+      declare -A beforeTs currentTs currentState currentSubstate savedBeforeTs
       for _u in $restartUnits; do
         if ! unit_confirmed_stopped "$_u"; then
           runningUnits="$runningUnits $_u"
-          # Capture the activation timestamp BEFORE the restart: right after
-          # `--no-block` returns, the OLD instance may still report `active`
-          # while the stop drain runs (up to 130 s). A changed
-          # ExecMainStartTimestamp plus ActiveState=active is the only
-          # evidence the NEW instance is up.
-          beforeTs[$_u]="$("$systemctl" show "$_u" --property=ExecMainStartTimestamp --value 2>/dev/null || echo none)"
+          currentTs[$_u]="$("$systemctl" show "$_u" --property=ExecMainStartTimestamp --value 2>/dev/null || echo none)"
+          currentState[$_u]="$("$systemctl" show "$_u" --property=ActiveState --value 2>/dev/null || echo unknown)"
+          currentSubstate[$_u]="$("$systemctl" show "$_u" --property=SubState --value 2>/dev/null || echo unknown)"
+          beforeTs[$_u]="''${currentTs[$_u]}"
         fi
       done
 
-      echo "crucible: restarting $restartUnits to load the new image"
-      if ! "$systemctl" try-restart --no-block $restartUnits; then
-        echo "crucible: restart of $restartUnits failed" >&2
-        exit 1
+      # A state file is written before the restart request. On a later run a
+      # confirmed request resumes instead of killing the new instance; an
+      # unconfirmed baseline is retried. A baseline is written before try-restart; requested is written after
+      # systemd accepts the request. This makes a crash in between recoverable
+      # without confusing an in-flight restart with a restart that never ran.
+      handoffResume=0
+      handoffPhase=""
+      if [ -r "$handoffStateFile" ]; then
+        _stateHeader="$(head -n 1 -- "$handoffStateFile" 2>/dev/null || true)"
+        case "$_stateHeader" in
+          "restart-requested:$pinnedId") handoffPhase="requested" ;;
+          "handoff-baseline:$pinnedId") handoffPhase="baseline" ;;
+        esac
+        if [ -n "$handoffPhase" ]; then
+          handoffResume=1
+          while IFS= read -r _line; do
+            case "$_line" in
+              handoff-baseline:*|restart-requested:*) ;;
+              *=*) savedBeforeTs["''${_line%%=*}"]="''${_line#*=}" ;;
+            esac
+          done < "$handoffStateFile"
+        fi
+      fi
+      if [ "$handoffResume" -eq 1 ]; then
+        for _u in $runningUnits; do
+          if [ -z "''${savedBeforeTs[$_u]+x}" ]; then
+            handoffResume=0
+            break
+          fi
+          _state="''${currentState[$_u]}"
+          _substate="''${currentSubstate[$_u]}"
+          # Only a confirmed failed unit is a controlled-restart case. An
+          # active unit with the old timestamp is not proof of a new process,
+          # so a confirmed request remains resumable rather than being killed.
+          if [ "$_state" = failed ] || [ "$_substate" = auto-restart ]; then
+            handoffResume=0
+            break
+          fi
+        done
+      fi
+      if [ "$handoffResume" -eq 1 ] && [ "$handoffPhase" = baseline ]; then
+        # With only a baseline, an unchanged active old process means the
+        # previous run died before it could enqueue the restart. If any unit
+        # is activating or has a new timestamp, the request may be in flight;
+        # resume instead of killing a process that may be loading weights.
+        _baselineAllOldActive=1
+        for _u in $runningUnits; do
+          if [ "''${currentTs[$_u]}" != "''${savedBeforeTs[$_u]}" ] \
+            || [ "''${currentState[$_u]}" != active ]; then
+            _baselineAllOldActive=0
+            break
+          fi
+        done
+        if [ "$_baselineAllOldActive" -eq 1 ]; then
+          handoffResume=0
+        fi
+      fi
+      for _u in $runningUnits; do
+        if [ "$handoffResume" -eq 1 ]; then
+          beforeTs[$_u]="''${savedBeforeTs[$_u]}"
+        else
+          beforeTs[$_u]="''${currentTs[$_u]}"
+        fi
+      done
+
+      if [ "$handoffResume" -eq 0 ]; then
+        # Persist the baseline before asking systemd to restart. If this write
+        # fails, do not issue a restart that a retry could not resume safely.
+        if ! write_handoff_state "handoff-baseline"; then
+          echo "crucible: could not record the hand-off baseline; refusing restart" >&2
+          exit 1
+        fi
+        echo "crucible: restarting $restartUnits to load the new image"
+        if ! "$systemctl" try-restart --no-block $restartUnits; then
+          echo "crucible: restart of $restartUnits failed" >&2
+          # The request was not confirmed, so a later run may make a controlled
+          # retry instead of treating this as an in-flight hand-off.
+          rm -f -- "$handoffStateFile" || true
+          exit 1
+        fi
+        # The request is confirmed now. If this secondary write fails, keep
+        # the baseline: a changed timestamp on retry proves progress, while
+        # an unchanged active old process is safe to retry.
+        if ! write_handoff_state "restart-requested"; then
+          echo "crucible: could not record confirmed hand-off phase; will reconcile from process timestamps on retry" >&2
+        fi
+      else
+        echo "crucible: resuming hand-off for $pinnedId without another restart"
       fi
 
       # --no-block returned when the job was ENQUEUED, not when it finished.
-      # The completed marker may only be written once every unit that was
-      # running is running the NEW instance again: if the restart later
-      # fails, the marker must still say `pending:` so the next run re-issues
-      # it instead of skipping on an exact id match. A failed unit exits at
-      # once (`ActiveState=failed`), and a Restart=on-failure role unit shows
-      # `SubState=auto-restart` while it waits to be restarted, which is also
-      # a failed hand-off rather than a slow one. A unit whose state cannot be
-      # read at all is NOT treated as up: `ActiveState=unknown` never equals
-      # `active`, so it is waited for and, failing that, times out into
-      # `pending:`. A unit still mid-restart is waited for (the stop drain
-      # alone is up to 130 s); a timeout leaves
-      # `pending:` and fails the run — the next run re-issues the restart. The
-      # cost of a pending marker is one extra try-restart per subsequent pull
-      # run; the cost of a false completed marker is a silently undeployed
-      # bump. The bounds are overridable for the test harness
-      # (CRUCIBLE_HANDOFF_WAIT / _INTERVAL).
-      # 300 s, not 240: the role unit's stop drain alone is TimeoutStopSec=180
-      # and the new instance still has to fork after that; 240 left no margin
-      # for a full-length drain plus scheduling.
-      handoffWait=''${CRUCIBLE_HANDOFF_WAIT:-300}
+      # The completed marker may only be written once every running unit has
+      # a new main process AND /health returns 200. A failed or auto-restarting
+      # unit fails the hand-off immediately. A timeout leaves `pending:` and
+      # handoff-state so a later run resumes a confirmed request without
+      # another restart. A confirmed failed/auto-restarting unit or an
+      # unconfirmed baseline gets a controlled restart. A failed try-restart
+      # command clears its unconfirmed baseline for retry.
+      # The default 1800 s wall-clock budget covers weight loading, including
+      # time spent in curl. The pull unit's 2 h start timeout leaves margin for
+      # the pull, stop drain, and health wait; both bounds are overridable for
+      # the test harness.
+      handoffWait=''${CRUCIBLE_HANDOFF_WAIT:-1800}
       handoffInterval=''${CRUCIBLE_HANDOFF_INTERVAL:-5}
       if [ -n "$runningUnits" ]; then
-        waited=0
+        # Use a wall-clock deadline: curl time and scheduler delays count just
+        # like sleep time. Each probe gets only the remaining budget.
+        handoffDeadline=$(( $( "$date" +%s ) + handoffWait ))
         while :; do
+          now="$("$date" +%s)"
+          if [ "$now" -ge "$handoffDeadline" ]; then
+            echo "crucible: restarted units are not confirmed active within $handoffWait seconds or /health did not return 200; hand-off left pending" >&2
+            # Keep handoff-state: a later run must resume this request rather
+            # than killing an engine that may still be loading.
+            exit 1
+          fi
+          remaining=$((handoffDeadline - now))
+          probeTimeout=5
+          if [ "$remaining" -lt "$probeTimeout" ]; then
+            probeTimeout="$remaining"
+          fi
           allNew=1
           anyFailed=0
           for _u in $runningUnits; do
             state="$("$systemctl" show "$_u" --property=ActiveState --value 2>/dev/null || echo unknown)"
             substate="$("$systemctl" show "$_u" --property=SubState --value 2>/dev/null || echo unknown)"
             ts="$("$systemctl" show "$_u" --property=ExecMainStartTimestamp --value 2>/dev/null || echo none)"
+            # ActiveState alone is not readiness: podman can report a new main
+            # process while the engine is still loading weights. Poll /health
+            # even during activation, but require all three conditions below.
+            if "$curl" --fail --silent --show-error --max-time "$probeTimeout" \
+              -H "Host: $healthHostHeader" "$healthUrl" >/dev/null 2>&1; then
+              healthOK=1
+            else
+              healthOK=0
+            fi
             if [ "$state" = failed ] || [ "$substate" = auto-restart ]; then
               anyFailed=1
               allNew=0
-            elif [ "$state" != active ] || [ "$ts" = "''${beforeTs[$_u]}" ] || [ "$ts" = none ]; then
-              # Not up yet, or still the pre-restart instance.
+            elif [ "$state" != active ] || [ "$ts" = "''${beforeTs[$_u]}" ] || [ "$ts" = none ] || [ "$healthOK" -eq 0 ]; then
+              # Not up yet, still the pre-restart instance, or not healthy.
               allNew=0
             fi
           done
@@ -1184,24 +1331,34 @@ let
             echo "crucible: a restarted unit is failed or in auto-restart; hand-off left pending" >&2
             exit 1
           fi
-          if [ "$waited" -ge "$handoffWait" ]; then
-            echo "crucible: restarted units are not confirmed active within ''${handoffWait}s; hand-off left pending" >&2
+          now="$("$date" +%s)"
+          if [ "$now" -ge "$handoffDeadline" ]; then
+            echo "crucible: restarted units are not confirmed active within $handoffWait seconds or /health did not return 200; hand-off left pending" >&2
             exit 1
           fi
-          sleep "$handoffInterval"
-          waited=$((waited + handoffInterval))
+          remaining=$((handoffDeadline - now))
+          sleepFor="$handoffInterval"
+          if [ "$sleepFor" -gt "$remaining" ]; then
+            sleepFor="$remaining"
+          fi
+          if [ "$sleepFor" -gt 0 ]; then
+            sleep "$sleepFor"
+          fi
         done
       fi
 
       # Only now is the hand-off complete, so only now does the marker stop
-      # saying `pending:`. Unchecked for the same reason as above: the worst
-      # case is one extra restart per subsequent run for as long as the write
-      # keeps failing, not a silently undeployed bump. Atomic for the same
-      # reason as the pending write: a crash here must not leave an EMPTY
-      # marker, which the skip path above would read as "nothing owed".
+      # saying `pending:`. If this write fails, keep handoff-state and exit
+      # nonzero: the next run must resume the verified hand-off rather than
+      # issuing another restart. The marker write is atomic, so a crash cannot
+      # leave an EMPTY marker that the skip path would read as "nothing owed".
       if ! write_marker "$pinnedId"; then
-        echo "crucible: could not record the completed hand-off in $markerFile; the next run may restart once more" >&2
+        echo "crucible: could not record the completed hand-off in $markerFile; hand-off left pending for a resume-only retry" >&2
+        exit 1
       fi
+      # The completed marker is authoritative. Cleanup failure must not turn a
+      # completed hand-off back into a restart request on the next run.
+      rm -f -- "$handoffStateFile" || true
     fi
     exit 0
   '';
@@ -1209,7 +1366,7 @@ let
   roleArgs =
     let
       # Profile defaults merged under host overrides: host keys win.
-      env = profileEntry.environment // cfg.environment;
+      env = effectiveEnvironment;
       argv =
         [
           "--name"
@@ -1854,8 +2011,9 @@ in
           # the try-restart that moves the server onto the freshly tagged
           # image.
           User = "root";
-          # Holds published-image-id, the marker that keeps a failed restart
-          # from being swallowed. Deliberately NOT cfg.podmanHome: that is the
+          # Holds published-image-id and handoff-state, which keep a failed
+          # restart recoverable without repeatedly killing a loading engine.
+          # Deliberately NOT cfg.podmanHome: that is the
           # service user's $HOME; this dir is root-owned systemd state.
           # (podmanHome defaults to /var/lib/crucible; StateDirectory=crucible
           # would collide with it.) StateDirectory renders under /var/lib.
@@ -1869,27 +2027,27 @@ in
             "CRUCIBLE_LOCAL_IMAGE=${localImage}"
             "CRUCIBLE_SERVICE_USER=${cfg.user}"
             "CRUCIBLE_STATE_DIR=/var/lib/crucible-pull"
+            "CRUCIBLE_HEALTH_URL=${healthUrl}"
+            "CRUCIBLE_HEALTH_HOST=${healthHostHeader}"
           ];
           ExecStart = pkgs.writeShellScript "crucible-pull" pullScript;
           # The image is the engine only (no weights); generous but bounded
           # well below the weight-fetch timeout on the sync unit.
-          TimeoutStartSec = "30min";
+          TimeoutStartSec = "2h";
           # A failed oneshot IS restarted by Restart=on-failure: a pull killed
           # by TimeoutStartSec still retries on a bounded schedule and then
           # settles `failed`.
           Restart = "on-failure";
           RestartSec = "60";
         };
-        # Bound the retry storm: a persistently unreachable registry or a
-        # digest that never resolves would otherwise restart every 60 s
-        # forever. Each start can spend up to ~30 s in the script's own
-        # retries before RestartSec=60 delays the next, so 10 starts span
-        # roughly 13-15 minutes; a 600 s window could never accumulate 10 and
-        # the burst limit would be dead. One hour makes the 10-start bound
-        # real while still allowing minutes of transient registry trouble.
+        # Bound the retry storm without resetting the window before a slow
+        # handoff can finish. A start may consume the full 2 h TimeoutStartSec;
+        # ten starts can therefore span 18h09m (nine 2 h runs plus nine 60 s
+        # RestartSec delays). A 21 h window keeps StartLimitBurst=10 effective
+        # for that worst case while still allowing later recovery.
         unitConfig = {
           StartLimitBurst = 10;
-          StartLimitIntervalSec = 3600;
+          StartLimitIntervalSec = "21h";
         };
       };
     })
