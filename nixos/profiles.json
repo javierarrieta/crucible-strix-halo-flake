@@ -2,7 +2,7 @@
   "nemochonk": {
     "label": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), ~64 GB",
     "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-    "revision": "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+    "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
     "exclude": [],
     "environment": {},
     "serveArgs": ["--streams", "4", "--ctx", "262144"]
