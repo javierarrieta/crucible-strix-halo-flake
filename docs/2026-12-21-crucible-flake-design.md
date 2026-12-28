@@ -348,20 +348,24 @@ Pull unit (when `pull.enable`):
 - Two retry layers, as halogen does: in-script retries (3 attempts, 15 s
   apart) and a bounded unit-level backstop — `Restart = on-failure` (a failed
   oneshot **is** restarted), `RestartSec = 60`,
-  `StartLimitBurst = 10` / `StartLimitIntervalSec = 3600`, and
+  `StartLimitBurst = 10` / `StartLimitIntervalSec = 21h`, and
   `TimeoutStartSec = 2h`. The 2 h timeout leaves room for the 1800 s health
-  wait. The script's persisted hand-off state is the primary storm bound;
-  systemd's start limit is only a backstop.
+  wait. A 21 h window covers the worst-case span of ten slow starts (nine 2 h
+  runs plus nine 60 s restart delays is 18h09m), so the burst limit cannot
+  reset before the tenth start. The script's persisted hand-off state is the
+  primary storm bound; systemd's start limit is only a backstop.
 - The hand-off marker (`published-image-id`) records `pending:<id>` before the
   tag moves and before the restart; failure to write that pending marker is
   fatal before the tag moves or any restart ("refusing hand-off"), so a
   failed marker write cannot leave the tag moved with no pending marker for
   the next retry to skip as completed, and a failed restart can never be
   silently skipped as an absent marker. The separate `handoff-state` file
-  records the pre-restart `ExecMainStartTimestamp`; a retry resumes that
-  hand-off instead of issuing another restart while the new process is
-  loading. Completion requires a changed timestamp, `ActiveState=active`,
-  and HTTP 200 from `/health`. The pre-restart discovery inspects `ActiveState`
+  records the pre-restart `ExecMainStartTimestamp` and distinguishes a
+  baseline written before `try-restart` from a confirmed request. A retry
+  resumes a confirmed hand-off instead of issuing another restart while the
+  new process is loading; a crash before confirmation retries the restart.
+  Completion requires a changed timestamp, `ActiveState=active`, and HTTP 200
+  from `/health` with an allowed `Host` header. The pre-restart discovery inspects `ActiveState`
   and `SubState` so failed/auto-restart units are included in verification
   (an `is-active` check would return non-zero and skip exactly the failed
   hand-offs); genuinely inactive/dead boot-queued units are skipped.

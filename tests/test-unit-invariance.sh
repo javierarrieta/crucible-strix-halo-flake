@@ -477,8 +477,8 @@ fi
 # under CRUCIBLE_PULL_UNIT_*.
 grep -q '^CRUCIBLE_PULL_UNIT_StartLimitBurst=10$' <<< "$PA" \
   && ok "pull StartLimitBurst=10 in [Unit]" || fail "pull StartLimitBurst wrong"
-grep -q '^CRUCIBLE_PULL_UNIT_StartLimitIntervalSec=3600$' <<< "$PA" \
-  && ok "pull StartLimitIntervalSec=3600 in [Unit]" || fail "pull StartLimitIntervalSec wrong"
+grep -q '^CRUCIBLE_PULL_UNIT_StartLimitIntervalSec=21h$' <<< "$PA" \
+  && ok "pull StartLimitIntervalSec=21h covers the slow-attempt burst" || fail "pull StartLimitIntervalSec wrong"
 grep -q '^CRUCIBLE_PULL_CFG_TimeoutStartSec=2h$' <<< "$PA" \
   && ok "pull TimeoutStartSec=2h leaves room for the health wait" || fail "pull timeout wrong"
 grep -q '^CRUCIBLE_PULL_CFG_Restart=on-failure$' <<< "$PA" \
@@ -515,9 +515,31 @@ for kv in \
   "CRUCIBLE_LOCAL_IMAGE=localhost/crucible:pinned" \
   "CRUCIBLE_SERVICE_USER=root" \
   "CRUCIBLE_STATE_DIR=/var/lib/crucible-pull" \
-  "CRUCIBLE_HEALTH_URL=http://127.0.0.1:8790/health"; do
+  "CRUCIBLE_HEALTH_URL=http://127.0.0.1:8790/health" \
+  "CRUCIBLE_HEALTH_HOST=localhost"; do
   if env_has "$pull_env" "$kv"; then ok "pull Environment: $kv"; else fail "pull Environment missing $kv"; fi
 done
+
+# The connection address and the Host allowlist are independent. A routable
+# bind must still probe its published address while sending an allowed Host.
+HO="$(render "rev = \"$REV_A\"; pull = true; image = \"$IMG_A\"; bind = \"192.0.2.10\"; apiKeyFile = \"$KEYFILE_HOST\"; allowedHosts = [ \"proxy.example\" ]")"
+ho_env="$(printf '%s\n' "$HO" | sed -n 's/^CRUCIBLE_PULL_CFG_Environment=//p')"
+if env_has "$ho_env" "CRUCIBLE_HEALTH_URL=http://192.0.2.10:8790/health" \
+  && env_has "$ho_env" "CRUCIBLE_HEALTH_HOST=proxy.example"; then
+  ok "routable bind keeps its connection URL and uses an allowed Host header"
+else
+  fail "routable bind health probe does not separate connection URL from allowed Host ($ho_env)"
+fi
+
+# An environment override replaces allowedHosts for the container too; the
+# probe must use the same effective list rather than the module default.
+HE="$(render "rev = \"$REV_A\"; pull = true; image = \"$IMG_A\"; envOverride = { CRUCIBLE_ALLOWED_HOSTS = \"env-proxy.example,other.example\"; }")"
+he_env="$(printf '%s\n' "$HE" | sed -n 's/^CRUCIBLE_PULL_CFG_Environment=//p')"
+if env_has "$he_env" "CRUCIBLE_HEALTH_HOST=env-proxy.example"; then
+  ok "health Host follows the effective environment allowlist override"
+else
+  fail "health Host ignores CRUCIBLE_ALLOWED_HOSTS environment override ($he_env)"
+fi
 
 # The drop target must be the DECLARED service user, not a hardcoded one: the
 # root-only render above cannot tell the two apart, so render rootless too and

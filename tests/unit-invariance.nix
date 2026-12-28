@@ -22,6 +22,7 @@
   metricsDir ? "",
   bind ? null,
   apiKeyFile ? null,
+  allowedHosts ? null,
   extraRunArgs ? [ ],
   exclude ? [ ],
   # Host-level served model ID (services.crucible.modelName): rendered as
@@ -64,6 +65,7 @@ let
         ) // (if user != null then { inherit user; } else { }) // (
           if bind != null then { bindAddress = bind; } else { }
         ) // (if apiKeyFile != null then { inherit apiKeyFile; } else { }) // (
+          if allowedHosts != null then { inherit allowedHosts; } else { }) // (
           if extraRunArgs != [ ] then { inherit extraRunArgs; } else { }) // (
           if modelName != null then { inherit modelName; } else { }
         ) // (

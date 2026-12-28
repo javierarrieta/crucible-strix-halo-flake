@@ -53,6 +53,7 @@ mkdir -p "$STUB" "$STATE" "$LOCALDIR" "$IDSDIR"
 # drift silently past this file.
 LOCAL_IMAGE="localhost/crucible:pinned"
 HEALTH_URL="http://127.0.0.1:8790/health"
+HEALTH_HOST="localhost"
 REAL_MV="$(command -v mv)"
 # The user the unit declares and the script must drop to for podman. One place,
 # used both as the injected CRUCIBLE_SERVICE_USER and as the asserted runuser
@@ -126,6 +127,7 @@ SYSTEMCTL_BIN="$(grep -oE '/nix/store/[^ "]+/bin/systemctl' "$SCRIPT" | head -1)
 RUNUSER_BIN="$(grep -oE '/nix/store/[^ "]+/bin/runuser' "$SCRIPT" | head -1)"
 ENV_BIN="$(grep -oE '/nix/store/[^ "]+/bin/env' "$SCRIPT" | head -1)"
 CURL_BIN="$(grep -oE '/nix/store/[^ "]+/bin/curl' "$SCRIPT" | head -1 || true)"
+DATE_BIN="$(grep -oE '/nix/store/[^ "]+/bin/date' "$SCRIPT" | head -1 || true)"
 [ -n "$PODMAN_BIN" ]    || fail "no podman path in the script"
 [ -n "$SYSTEMCTL_BIN" ] || fail "no systemctl path in the script"
 [ -n "$RUNUSER_BIN" ]   || fail "no runuser path in the script"
@@ -135,6 +137,9 @@ for p in "$PODMAN_BIN" "$SYSTEMCTL_BIN" "$RUNUSER_BIN" "$ENV_BIN"; do
 done
 if [ -n "$CURL_BIN" ]; then
   assert_store_path_real "$CURL_BIN"
+fi
+if [ -n "$DATE_BIN" ]; then
+  assert_store_path_real "$DATE_BIN"
 fi
 
 # Fix guard: a bare `runuser` is not on a unit's PATH, so every invocation must
@@ -151,14 +156,18 @@ fi
 # itself rather than a host binary in the middle.
 stubify() { # script out
   local curl_rewrite=()
+  local date_rewrite=()
   if [ -n "$CURL_BIN" ]; then
     curl_rewrite=(-e "s|$CURL_BIN|$STUB/curl|g")
+  fi
+  if [ -n "$DATE_BIN" ]; then
+    date_rewrite=(-e "s|$DATE_BIN|$STUB/date|g")
   fi
   sed -e "s|$PODMAN_BIN|$STUB/podman|g" \
       -e "s|$SYSTEMCTL_BIN|$STUB/systemctl|g" \
       -e "s|$RUNUSER_BIN|$STUB/runuser|g" \
       -e "s|$ENV_BIN|$(command -v env)|g" \
-      "${curl_rewrite[@]}" \
+      "${curl_rewrite[@]}" "${date_rewrite[@]}" \
       "$1" > "$2"
   chmod +x "$2"
   # Nothing may still exec a real store binary: line 1 is the shebang, which
@@ -202,6 +211,9 @@ stubify "$SCRIPT" "$WORK/pull.sh"
 #   role_old_active     exists => after restart the unit is active with an
 #                       unchanged timestamp (no evidence of a new process).
 #   health_fail         exists => the curl stub returns a failed health probe.
+#   health_host_required exists => curl must send exactly this Host header.
+#   curl_delay          contains seconds to add to the fake wall clock per probe.
+#   crash_after_handoff_state exists => kill the pull script after the baseline rename.
 #   restart_fail        exists => `systemctl try-restart` exits 1
 #   tag_fail            exists => `podman tag` exits 1 without persisting state
 # Encoded ref: slashes -> %. Every stub invocation appends one line to
@@ -365,7 +377,20 @@ STUB
 cat > "$STUB/sleep" <<'STUB'
 #!/usr/bin/env bash
 printf 'sleep %s\n' "$*" >> "$CALLS"
+# Advance the fake wall clock instead of making the suite sleep in real time.
+delay="${1:-0}"
+clock="$(cat "$WORK/clock" 2>/dev/null || echo 0)"
+printf '%s\n' "$((clock + delay))" > "$WORK/clock"
 exit 0
+STUB
+
+cat > "$STUB/date" <<'STUB'
+#!/usr/bin/env bash
+if [ "$#" -ne 1 ] || [ "$1" != "+%s" ]; then
+  printf 'unexpected date args: %s\n' "$*" >&2
+  exit 2
+fi
+cat "$WORK/clock"
 STUB
 
 cat > "$STUB/curl" <<'STUB'
@@ -375,6 +400,28 @@ case "$*" in
   *"/health"*) ;;
   *) printf 'unexpected curl URL: %s\n' "$*" >&2; exit 2 ;;
 esac
+host_header=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -H)
+      shift
+      host_header="${1:-}"
+      ;;
+  esac
+  shift
+done
+if [ -f "$WORK/health_host_required" ]; then
+  expected="$(cat "$WORK/health_host_required")"
+  if [ "$host_header" != "Host: $expected" ]; then
+    printf 'wrong Host header: [%s], expected [Host: %s]\n' "$host_header" "$expected" >&2
+    exit 1
+  fi
+fi
+if [ -f "$WORK/curl_delay" ]; then
+  delay="$(cat "$WORK/curl_delay")"
+  clock="$(cat "$WORK/clock" 2>/dev/null || echo 0)"
+  printf '%s\n' "$((clock + delay))" > "$WORK/clock"
+fi
 [ -f "$WORK/health_fail" ] && exit 1
 exit 0
 STUB
@@ -391,10 +438,17 @@ if [ -f "$WORK/marker_fail_completed" ] && [ "${@: -1}" = "$WORK/state/published
     *) exit 1 ;;
   esac
 fi
-exec "$REAL_MV" "$@"
+"$REAL_MV" "$@" || exit $?
+# Simulate a pull-unit crash in the window after the handoff baseline is
+# renamed into place but before systemctl try-restart is called.
+if [ -f "$WORK/crash_after_handoff_state" ] && [ "${@: -1}" = "$WORK/state/handoff-state" ]; then
+  kill -TERM "$PPID"
+  exit 0
+fi
+exit 0
 STUB
 
-chmod +x "$STUB"/podman "$STUB"/systemctl "$STUB"/runuser "$STUB"/sleep "$STUB"/curl "$STUB"/mv
+chmod +x "$STUB"/podman "$STUB"/systemctl "$STUB"/runuser "$STUB"/sleep "$STUB"/date "$STUB"/curl "$STUB"/mv
 
 # --- harness -----------------------------------------------------------------
 # reset: wipe all scenario state. Each case then lays down only the files it
@@ -406,7 +460,9 @@ reset() {
   rm -f "$WORK/role_down" "$WORK/role_failed" "$WORK/role_auto_restart" "$WORK/role_stuck"
   rm -f "$WORK/role_activating" "$WORK/role_probe_fail" "$WORK/role_loading" "$WORK/role_old_active"
   rm -f "$WORK/health_fail" "$WORK/health_ready" "$WORK/marker_fail_completed"
+  rm -f "$WORK/health_host_required" "$WORK/curl_delay" "$WORK/crash_after_handoff_state"
   rm -f "$WORK/restart_fail" "$WORK/restart_count" "$WORK/tag_fail"
+  printf '0\n' > "$WORK/clock"
   rm -rf "$LOCALDIR" "$IDSDIR" "$STATE"
   mkdir -p "$LOCALDIR" "$IDSDIR" "$STATE"
 }
@@ -426,7 +482,7 @@ systemctl_argv() {
 enc_ref() { printf '%s' "${1//\//%}"; }
 
 # The unit supplies these through Environment=; test-unit-invariance.sh pins
-# each of the six names AND its value on the CRUCIBLE_PULL_CFG_Environment
+# each of the seven names AND its value on the CRUCIBLE_PULL_CFG_Environment
 # line, plus StateDirectory=crucible-pull, so a name renamed or dropped there
 # cannot pass unnoticed. This harness injects the same contract to run the
 # script.
@@ -435,6 +491,7 @@ run_script() { # image digest
   HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK/xdg" \
   WORK="$WORK" CALLS="$CALLS" CALLS_SYSTEMCTL="$CALLS_SYSTEMCTL" REAL_MV="$REAL_MV" \
   CRUCIBLE_STATE_DIR="$STATE" CRUCIBLE_HEALTH_URL="$HEALTH_URL" \
+  CRUCIBLE_HEALTH_HOST="$HEALTH_HOST" \
   CRUCIBLE_IMAGE="$1" CRUCIBLE_DIGEST="$2" \
   CRUCIBLE_LOCAL_IMAGE="$LOCAL_IMAGE" CRUCIBLE_SERVICE_USER="$SERVICE_USER" \
   PATH="$STUB:$PATH" \
@@ -999,6 +1056,65 @@ expect_eq "old-timestamp retry remains pending" 1 "$RC"
 expect_eq "old-timestamp retry does not restart again" 1 "$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"
 expect_eq "old-timestamp retry leaves marker pending" "pending:$PINNED_ID" "$(marker_content)"
 unset CRUCIBLE_HANDOFF_WAIT CRUCIBLE_HANDOFF_INTERVAL
+
+echo "--- 26) health probe sends an allowed Host header ---"
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+printf 'proxy.example\n' > "$WORK/health_host_required"
+HEALTH_HOST="proxy.example"
+export CRUCIBLE_HANDOFF_WAIT=1 CRUCIBLE_HANDOFF_INTERVAL=1
+run_script "$IMAGE" "$DIGEST"
+HEALTH_HOST="localhost"
+unset CRUCIBLE_HANDOFF_WAIT CRUCIBLE_HANDOFF_INTERVAL
+expect_eq "allowed-Host run completes" 0 "$RC"
+expect_eq "allowed-Host run completes marker" "$PINNED_ID" "$(marker_content)"
+expect_eq "allowed-Host run issues one restart" 1 "$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"
+
+echo "--- 27) crash after baseline write retries the restart ---"
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$WORK/crash_after_handoff_state"
+export CRUCIBLE_HANDOFF_WAIT=1 CRUCIBLE_HANDOFF_INTERVAL=1
+run_script "$IMAGE" "$DIGEST"
+first_rc=$RC
+if [ "$first_rc" -ne 0 ]; then
+  ok "simulated crash stops the first run"
+else
+  fail "simulated crash did not stop the first run"
+fi
+expect_eq "crash happens before restart" 0 "$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"
+if [ -f "$STATE/handoff-state" ]; then
+  ok "crash leaves handoff state"
+else
+  fail "crash discarded handoff state"
+fi
+rm -f "$WORK/crash_after_handoff_state"
+run_script "$IMAGE" "$DIGEST"
+unset CRUCIBLE_HANDOFF_WAIT CRUCIBLE_HANDOFF_INTERVAL
+expect_eq "retry after pre-restart crash completes" 0 "$RC"
+expect_eq "retry after pre-restart crash issues restart" 1 "$(cat "$WORK/restart_count" 2>/dev/null || echo 0)"
+expect_eq "retry after pre-restart crash completes marker" "$PINNED_ID" "$(marker_content)"
+
+echo "--- 28) curl latency counts toward the wall-clock handoff deadline ---"
+reset
+printf '%s\n' "$PINNED_ID" > "$IDSDIR/$(enc_ref "$IMAGE")"
+touch "$LOCALDIR/$(enc_ref "$IMAGE")"
+touch "$WORK/role_stuck" "$WORK/health_fail"
+printf '1\n' > "$WORK/curl_delay"
+export CRUCIBLE_HANDOFF_WAIT=2 CRUCIBLE_HANDOFF_INTERVAL=1
+run_script "$IMAGE" "$DIGEST"
+unset CRUCIBLE_HANDOFF_WAIT CRUCIBLE_HANDOFF_INTERVAL
+expect_eq "wall-clock timeout exits nonzero" 1 "$RC"
+expect_eq "wall-clock timeout does not exceed budget with extra probes" 1 "$(stub_calls curl)"
+expect_eq "wall-clock timeout advances fake clock only to deadline" 2 "$(cat "$WORK/clock")"
+if grep -q -- '--max-time 2' "$CALLS"; then
+  ok "curl receives the remaining wall-clock budget"
+else
+  fail "curl did not receive the remaining wall-clock budget"
+  grep '^curl ' "$CALLS" | sed 's/^/  | /'
+fi
 
 echo "--- the rootless drop targets the declared service user ---"
 if [ "$(stub_calls "runuser")" -ge 1 ]; then
