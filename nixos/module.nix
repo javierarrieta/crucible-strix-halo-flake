@@ -1525,7 +1525,7 @@ in
 
     image = lib.mkOption {
       type = lib.types.str;
-      default = "ghcr.io/jaedync/crucible-strix-halo:v0.62.0@sha256:7eb1e6eb2646617dec8f30c7e57154876197a4b10e1b3f2670c0fd4bfbc11518";
+      default = "ghcr.io/jaedync/crucible-strix-halo:v0.63.0@sha256:f56b6e3ae29ec351293248c008da2d5b2d83bb16d500f0c405295fc5c3b5a700";
       description = ''
         Full container-image reference, digest-pinned
         (name:tag@sha256:<digest>). With pull.enable = true the pull unit
