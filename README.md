@@ -443,8 +443,9 @@ scripts/bump-crucible.sh --set-profile <name> --repo <owner/repo> [--rev <ref>]
   preflight, commit, push, and PR creation: an open PR skips, while a branch
   without a PR or an API failure
   is nonzero. Auto weights updates replace only the old revision value and
-  preserve the catalog's formatting. Its PR body contains only pin changes and
-  review text, never upstream release notes or author names; mention-shaped
+  preserve the catalog's formatting. Its PR body contains pin changes, review
+  text, and links to the Crucible release notes and pinned NemoChonk commit;
+  it never copies upstream release-note prose or author names. Mention-shaped
   handles are refused before publication.
 
 ## 10. Testing

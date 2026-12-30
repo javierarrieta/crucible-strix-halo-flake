@@ -1001,6 +1001,8 @@ run_bump --auto
 assert_rc 0 "auto image-only exits 0"
 assert_output_has image_changed true "auto image-only sets image_changed"
 assert_output_has weights_changed false "auto image-only leaves weights unchanged"
+assert_output_has image_release_url "https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.55.0" "auto image-only emits the Crucible release link"
+assert_output_has weights_commit_url "" "auto image-only does not emit an unchanged weights link"
 cp "$WORK/module.before" "$WORK/module.expected"
 replace_image_default_in "$WORK/module.expected" "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
 assert_files_equal "$WORK/module.expected" "$TREPO/nixos/module.nix" "auto image-only writes only the image pin"
@@ -1016,6 +1018,8 @@ run_bump --auto
 assert_rc 0 "auto weights-only exits 0"
 assert_output_has image_changed false "auto weights-only leaves image unchanged"
 assert_output_has weights_changed true "auto weights-only sets weights_changed"
+assert_output_has image_release_url "" "auto weights-only does not emit an unchanged image link"
+assert_output_has weights_commit_url "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/${SHA_OTHER}" "auto weights-only emits the pinned NemoChonk commit link"
 assert_output_has branch "bump/nemochonk-${SHA_OTHER}" "auto weights-only emits the nemochonk branch"
 assert_output_has pr_title "bump: nemochonk -> ${SHA_OTHER:0:7}" "auto weights-only emits the nemochonk PR title"
 assert_json_eq "$TREPO/nixos/profiles.json" '.nemochonk.revision' "$SHA_OTHER" "auto weights-only writes the new SHA"
@@ -1032,6 +1036,8 @@ write_curl_config "tags_body='[\"v0.51.4\",\"v0.55.0\"]'" \
 run_bump --auto
 assert_rc 0 "auto combined exits 0"
 assert_output_has changed true "auto combined sets changed"
+assert_output_has image_release_url "https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.55.0" "auto combined emits the Crucible release link"
+assert_output_has weights_commit_url "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/${SHA_OTHER}" "auto combined emits the pinned NemoChonk commit link"
 assert_output_has branch "bump/crucible-v0.55.0-${DIGEST_B#sha256:}-nemochonk-${SHA_OTHER}" "auto combined emits the combined branch"
 assert_output_has pr_title "bump: crucible v0.51.4 -> v0.55.0, nemochonk -> ${SHA_OTHER:0:7}" "auto combined emits the combined PR title"
 assert_json_eq "$TREPO/nixos/profiles.json" '.nemochonk.revision' "$SHA_OTHER" "auto combined writes weights"
@@ -1053,6 +1059,8 @@ assert_output_has changed false "auto unchanged sets changed false"
 assert_output_has outcome none "auto unchanged reports outcome none"
 assert_output_has branch "" "auto unchanged emits an empty branch"
 assert_output_has pr_title "" "auto unchanged emits an empty PR title"
+assert_output_has image_release_url "" "auto unchanged emits no image release link"
+assert_output_has weights_commit_url "" "auto unchanged emits no weights commit link"
 assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto unchanged leaves module byte-identical"
 assert_files_equal "$WORK/profiles.before" "$TREPO/nixos/profiles.json" "auto unchanged leaves profiles byte-identical"
 
@@ -1067,6 +1075,7 @@ run_bump --auto
 assert_rc 0 "auto moved digest exits 0"
 assert_output_has image_changed true "auto moved digest sets image_changed"
 assert_output_has image_reason tag-moved "auto moved digest reports tag-moved"
+assert_output_has image_release_url "https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.55.0" "auto moved digest still emits the release link"
 cp "$WORK/module.before" "$WORK/module.expected"
 replace_image_default_in "$WORK/module.expected" "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
 assert_files_equal "$WORK/module.expected" "$TREPO/nixos/module.nix" "auto moved digest writes the new digest"
@@ -1082,6 +1091,8 @@ run_bump --auto
 assert_rc 0 "auto image change survives weights probe failure"
 assert_output_has weights_probe failed "auto image change reports weights probe failure"
 assert_output_has weights_changed false "auto image change does not invent a weights change"
+assert_output_has image_release_url "https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.55.0" "auto image change keeps its release link when weights probe fails"
+assert_output_has weights_commit_url "" "auto failed weights probe emits no commit link"
 cp "$WORK/module.before" "$WORK/module.expected"
 replace_image_default_in "$WORK/module.expected" "${IMAGE_REPO}:v0.55.0@${DIGEST_B}"
 assert_files_equal "$WORK/module.expected" "$TREPO/nixos/module.nix" "auto image change survives weights probe failure writes image"
@@ -1098,6 +1109,8 @@ run_bump --auto
 assert_rc 0 "auto weights change survives image probe failure"
 assert_output_has image_probe failed "auto weights change reports image probe failure"
 assert_output_has weights_changed true "auto weights change survives image probe failure"
+assert_output_has image_release_url "" "auto failed image probe emits no release link"
+assert_output_has weights_commit_url "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/${SHA_OTHER}" "auto weights change keeps its commit link when image probe fails"
 assert_json_eq "$TREPO/nixos/profiles.json" '.nemochonk.revision' "$SHA_OTHER" "auto image probe failure still writes weights"
 assert_files_equal "$WORK/module.before" "$TREPO/nixos/module.nix" "auto image probe failure leaves module byte-identical"
 
@@ -1586,6 +1599,17 @@ grep -qF './scripts/bump-crucible-pr.sh create' "$workflow" \
 grep -qF 'bash scripts/verify-units.sh' "$workflow" \
   && ok "workflow includes the systemd verification gate" \
   || fail "workflow includes the systemd verification gate"
+grep -qF '## Release notes' "$workflow" \
+  && ok "workflow includes a release notes section" \
+  || fail "workflow includes a release notes section"
+if grep -qF 'IMAGE_RELEASE_URL: ${{ steps.bump.outputs.image_release_url }}' "$workflow" && \
+  grep -qF 'WEIGHTS_COMMIT_URL: ${{ steps.bump.outputs.weights_commit_url }}' "$workflow" && \
+  grep -qF 'echo "- [Crucible image release notes]($IMAGE_RELEASE_URL)"' "$workflow" && \
+  grep -qF 'echo "- [NemoChonk pinned commit]($WEIGHTS_COMMIT_URL)"' "$workflow"; then
+  ok "workflow includes both release link templates"
+else
+  fail "workflow includes both release link templates"
+fi
 if awk '/Run bump validation suites/{v=1} /Open the bump PR/{if(v) found=1} END{exit !found}' "$workflow"; then
   ok "workflow validates before creating the PR"
 else

@@ -836,7 +836,7 @@ auto_mode() {
   local image_probe=ok weights_probe=ok
   local image_changed=false weights_changed=false image_reason=none
   local changed=false branch="" pr_title="" outcome=none
-  local new_image="" new_weights=""
+  local new_image="" new_weights="" image_release_url="" weights_commit_url=""
 
   pinned="$(image_default)" || exit $?
   case "$pinned" in
@@ -919,6 +919,13 @@ auto_mode() {
     changed=true
   fi
 
+  if [ "$image_changed" = true ]; then
+    image_release_url="https://github.com/jaedync/crucible-strix-halo/releases/tag/${GHCR_TAG}"
+  fi
+  if [ "$weights_changed" = true ]; then
+    weights_commit_url="https://huggingface.co/${repo}/tree/${HF_HEAD_SHA}"
+  fi
+
   if [ "$changed" = true ]; then
     if [ "$image_changed" = true ] && [ "$weights_changed" = true ]; then
       branch="bump/crucible-${GHCR_TAG}-${GHCR_DIGEST#sha256:}-nemochonk-${HF_HEAD_SHA}"
@@ -951,6 +958,8 @@ auto_mode() {
   auto_out new_image "$new_image"
   auto_out current_weights "$cur_weights"
   auto_out new_weights "$new_weights"
+  auto_out image_release_url "$image_release_url"
+  auto_out weights_commit_url "$weights_commit_url"
   auto_out image_reason "$image_reason"
   auto_out branch "$branch"
   auto_out pr_title "$pr_title"

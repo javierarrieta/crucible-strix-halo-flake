@@ -61,6 +61,8 @@ jobs:
           NEW_IMAGE: ${{ steps.bump.outputs.new_image }}
           CURRENT_WEIGHTS: ${{ steps.bump.outputs.current_weights }}
           NEW_WEIGHTS: ${{ steps.bump.outputs.new_weights }}
+          IMAGE_RELEASE_URL: ${{ steps.bump.outputs.image_release_url }}
+          WEIGHTS_COMMIT_URL: ${{ steps.bump.outputs.weights_commit_url }}
           IMAGE_CHANGED: ${{ steps.bump.outputs.image_changed }}
           WEIGHTS_CHANGED: ${{ steps.bump.outputs.weights_changed }}
           IMAGE_PROBE: ${{ steps.bump.outputs.image_probe }}
@@ -69,8 +71,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Keep upstream release notes and author names out of this body.
-          # The body is generated only from reviewed pin values and review text.
+          # Keep upstream release-note prose and author names out of this body.
+          # Only reviewed pin values, upstream links, and review text are included.
           {
             echo "## What moved"
             echo
@@ -93,6 +95,16 @@ jobs:
             if [ "$WEIGHTS_PROBE" = failed ]; then
               echo
               echo "> Weights probe failed; nemochonk was not changed."
+            fi
+            if [ -n "$IMAGE_RELEASE_URL" ] || [ -n "$WEIGHTS_COMMIT_URL" ]; then
+              echo
+              echo "## Release notes"
+              if [ -n "$IMAGE_RELEASE_URL" ]; then
+                echo "- [Crucible image release notes]($IMAGE_RELEASE_URL)"
+              fi
+              if [ -n "$WEIGHTS_COMMIT_URL" ]; then
+                echo "- [NemoChonk pinned commit]($WEIGHTS_COMMIT_URL)"
+              fi
             fi
             echo
             echo "- [ ] Review the image contract and nemochonk checkpoint compatibility"
